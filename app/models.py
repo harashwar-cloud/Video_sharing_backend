@@ -65,3 +65,13 @@ class PlaybackState(Base):
     last_updated_at = Column(String, default=lambda: datetime.now().isoformat())
 
     last_updated_by = relationship("User", foreign_keys=[last_updated_by_id])
+
+
+class RoomMembership(Base):
+    __tablename__ = "room_memberships"
+
+    id = Column(Integer, primary_key=True, index=True)
+    room_code = Column(String, index=True, nullable=False)
+    username = Column(String, index=True, nullable=False)
+    active = Column(Boolean, default=True)
+    joined_at = Column(String, default=lambda: datetime.now().isoformat())

@@ -7,22 +7,41 @@ import hashlib
 import base64
 import json
 import threading
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Dict, Set, List, Optional
 import requests as http_requests
+from dotenv import load_dotenv
 from fastapi import FastAPI, Request, Depends, UploadFile, File, Form, Header, HTTPException, WebSocket, WebSocketDisconnect, Query
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI()
+load_dotenv()
 
-FRONTEND_URL = os.getenv("FRONTEND_URL", os.getenv("ALLOWED_ORIGINS", "http://localhost:5173"))
+from .browser_control import BrowserControlPlane, build_browser_router
+
+browser_control_plane = BrowserControlPlane()
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    await browser_control_plane.start_worker_bridge()
+    try:
+        yield
+    finally:
+        await browser_control_plane.stop_worker_bridge()
+
+
+app = FastAPI(lifespan=lifespan)
+
+FRONTEND_URL = os.getenv("FRONTEND_URL", os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174"))
 ALLOWED_ORIGINS = [url.strip() for url in FRONTEND_URL.split(",") if url.strip()]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:[0-9]+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -266,6 +285,52 @@ async def get_current_user(authorization: Optional[str] = Header(None)):
         raise HTTPException(status_code=401, detail=str(e))
 
 
+def record_room_membership(db, room_code: str, username: str) -> None:
+    existing = db.query(models.RoomMembership).filter_by(room_code=room_code, username=username).first()
+    if existing:
+        existing.active = True
+    else:
+        db.add(models.RoomMembership(room_code=room_code, username=username, active=True))
+    db.commit()
+
+
+def deactivate_room_membership(db, room_code: str, username: str) -> None:
+    existing = db.query(models.RoomMembership).filter_by(room_code=room_code, username=username).first()
+    if existing:
+        existing.active = False
+        db.commit()
+
+
+def get_db_active_members(db, room_code: str) -> set[str]:
+    rows = db.query(models.RoomMembership).filter_by(room_code=room_code, active=True).all()
+    members = {r.username for r in rows}
+    members.update(room_manager.get_members(room_code))
+    return members
+
+
+def ensure_room_membership(db, room_code: str, username: str) -> models.Room:
+    room = db.query(models.Room).filter_by(code=room_code).first()
+    if not room:
+        raise HTTPException(status_code=404, detail="Room not found")
+    if room.creator and room.creator.username == username:
+        return room
+    membership = db.query(models.RoomMembership).filter_by(
+        room_code=room_code, username=username, active=True
+    ).first()
+    if not membership:
+        raise HTTPException(status_code=403, detail="Unauthorized: You are not a member of this room")
+    return room
+
+
+def require_room_creator(db, room_code: str, user: dict) -> models.Room:
+    room = db.query(models.Room).filter_by(code=room_code).first()
+    if not room:
+        raise HTTPException(status_code=404, detail="Room not found")
+    if room.creator_id != user["id"]:
+        raise HTTPException(status_code=403, detail="Unauthorized: Only the room host (creator) can perform this action")
+    return room
+
+
 # REST Endpoints
 @app.get("/health")
 async def health_check():
@@ -490,19 +555,20 @@ async def create_room(req: RoomRequest, user: dict = Depends(get_current_user)):
         )
         db.add(new_state)
         db.commit()
+        record_room_membership(db, code, user["username"])
         
         serialized = serialize_room(new_room, db)
         
     return serialized
 
 @app.get("/api/rooms")
-async def get_all_rooms():
+async def get_all_rooms(user: dict = Depends(get_current_user)):
     with db_session() as db:
         rooms = db.query(models.Room).all()
         return [serialize_room(r, db) for r in rooms]
 
 @app.post("/api/rooms/join/{code}")
-async def join_room(code: str):
+async def join_room(code: str, user: dict = Depends(get_current_user)):
     with db_session() as db:
         room = db.query(models.Room).filter_by(code=code).first()
         if not room:
@@ -510,26 +576,25 @@ async def join_room(code: str):
         if not room.active:
             room.active = True
             db.commit()
+        record_room_membership(db, code, user["username"])
         return serialize_room(room, db)
 
 @app.get("/api/rooms/{code}")
-async def get_room(code: str):
+async def get_room(code: str, user: dict = Depends(get_current_user)):
     with db_session() as db:
-        room = db.query(models.Room).filter_by(code=code).first()
-        if not room:
-            raise HTTPException(status_code=404, detail="Room not found")
+        room = ensure_room_membership(db, code, user["username"])
         return serialize_room(room, db)
 
 @app.get("/api/rooms/{code}/participants")
-async def get_participants(code: str):
+async def get_participants(code: str, user: dict = Depends(get_current_user)):
+    with db_session() as db:
+        ensure_room_membership(db, code, user["username"])
     return list(room_manager.get_members(code))
 
 @app.get("/api/rooms/{code}/analytics")
-async def get_analytics(code: str):
+async def get_analytics(code: str, user: dict = Depends(get_current_user)):
     with db_session() as db:
-        room = db.query(models.Room).filter_by(code=code).first()
-        if not room:
-            raise HTTPException(status_code=404, detail="Room not found")
+        room = ensure_room_membership(db, code, user["username"])
             
         state = db.query(models.PlaybackState).filter_by(room_code=code).first()
         playing = state.playing if state else False
@@ -555,12 +620,7 @@ async def get_analytics(code: str):
 @app.post("/api/rooms/{code}/change-video/{video_id}")
 async def change_room_video(code: str, video_id: int, user: dict = Depends(get_current_user)):
     with db_session() as db:
-        room = db.query(models.Room).filter_by(code=code).first()
-        if not room:
-            raise HTTPException(status_code=404, detail="Room not found")
-            
-        if room.creator.username != user["username"] and user["role"] != "ROLE_ADMIN":
-            raise HTTPException(status_code=403, detail="Unauthorized: Only room administrator can change video")
+        room = require_room_creator(db, code, user)
             
         video = db.query(models.Video).filter_by(id=video_id).first()
         if not video:
@@ -599,19 +659,15 @@ async def change_room_video(code: str, video_id: int, user: dict = Depends(get_c
 @app.delete("/api/rooms/{code}")
 async def end_room_session(code: str, user: dict = Depends(get_current_user)):
     with db_session() as db:
-        room = db.query(models.Room).filter_by(code=code).first()
-        if not room:
-            raise HTTPException(status_code=404, detail="Room not found")
-            
-        if room.creator.username != user["username"] and user["role"] != "ROLE_ADMIN":
-            raise HTTPException(status_code=403, detail="Unauthorized: Only room administrator can end session")
-            
+        room = require_room_creator(db, code, user)
         room.active = False
+    await browser_control_plane.close_room(code)
     return "Session ended successfully"
 
 @app.get("/api/rooms/{code}/chat-history")
-async def get_chat_history(code: str):
+async def get_chat_history(code: str, user: dict = Depends(get_current_user)):
     with db_session() as db:
+        ensure_room_membership(db, code, user["username"])
         history = db.query(models.ChatMessage).filter_by(room_code=code).order_by(models.ChatMessage.id.asc()).all()
         return [
             {
@@ -1195,15 +1251,13 @@ async def evict_cache(file_id: str):
 # ─────────────────────────────────────────────────────────────────────────────
 
 @app.get("/api/rooms/{code}/viewer-readiness")
-async def get_viewer_readiness(code: str):
+async def get_viewer_readiness(code: str, user: dict = Depends(get_current_user)):
     """
     Return the current viewer buffering readiness for a room.
     Used by the admin to know when all viewers have buffered enough to play.
     """
     with db_session() as db:
-        room = db.query(models.Room).filter_by(code=code).first()
-        if not room:
-            raise HTTPException(404, "Room not found")
+        ensure_room_membership(db, code, user["username"])
 
     members        = room_manager.get_members(code)
     total_viewers  = len(members)
@@ -1363,49 +1417,107 @@ async def websocket_endpoint(websocket: WebSocket):
             print(f"[WS] Command: {cmd}, Destination: {headers.get('destination')}", flush=True)
             
             if cmd in ("CONNECT", "STOMP"):
-                # Handle auth token from headers
-                auth_header = headers.get("Authorization")
-                if auth_header and auth_header.startswith("Bearer "):
-                    token = auth_header[len("Bearer "):]
-                    try:
-                        conn.username = verify_jwt(token)
-                    except Exception:
-                        pass
-                
+                # Require valid JWT token on WebSocket CONNECT
+                auth_header = headers.get("Authorization") or headers.get("authorization")
+                if not auth_header or not auth_header.startswith("Bearer "):
+                    err_frame = make_stomp_frame("ERROR", {"message": "Authentication required"}, "Missing Bearer token")
+                    await websocket.send_text(err_frame)
+                    await websocket.close(code=1008)
+                    break
+
+                token = auth_header[len("Bearer "):]
+                try:
+                    verified_username = verify_jwt(token)
+                    with db_session() as db:
+                        user_obj = db.query(models.User).filter_by(username=verified_username).first()
+                        if not user_obj:
+                            raise ValueError("User not found")
+                    conn.username = verified_username
+                except Exception as exc:
+                    err_frame = make_stomp_frame("ERROR", {"message": "Authentication failed"}, str(exc))
+                    await websocket.send_text(err_frame)
+                    await websocket.close(code=1008)
+                    break
+
                 resp = make_stomp_frame("CONNECTED", {
                     "version": "1.1",
                     "heart-beat": "0,0"
                 })
                 await websocket.send_text(resp)
-                
+
             elif cmd == "SUBSCRIBE":
+                if not conn.username:
+                    err_frame = make_stomp_frame("ERROR", {"message": "Unauthenticated subscription rejected"})
+                    await websocket.send_text(err_frame)
+                    await websocket.close(code=1008)
+                    break
+
                 sub_id = headers.get("id")
-                dest = headers.get("destination")
+                dest = headers.get("destination") or ""
+                parts = dest.split("/")
+                # Expected room topic: /topic/room/{roomCode}/{channel}...
+                if len(parts) < 5 or parts[1] != "topic" or parts[2] != "room":
+                    err_frame = make_stomp_frame("ERROR", {"message": "Unauthorized subscription topic"})
+                    await websocket.send_text(err_frame)
+                    continue
+
+                sub_room_code = parts[3]
+                sub_channel = parts[4]
+                authorized_sub = False
+                try:
+                    with db_session() as db:
+                        room = ensure_room_membership(db, sub_room_code, conn.username)
+                        if sub_channel == "kick" and len(parts) >= 6:
+                            target_kick = parts[5]
+                            authorized_sub = (target_kick == conn.username) or (room.creator and room.creator.username == conn.username)
+                        else:
+                            authorized_sub = True
+                except HTTPException:
+                    authorized_sub = False
+
+                if not authorized_sub:
+                    err_frame = make_stomp_frame("ERROR", {"message": "Forbidden: not authorized for this room topic"})
+                    await websocket.send_text(err_frame)
+                    continue
+
                 if sub_id and dest:
                     conn.subscriptions[sub_id] = dest
-                    
+
             elif cmd == "UNSUBSCRIBE":
                 sub_id = headers.get("id")
                 if sub_id and sub_id in conn.subscriptions:
                     del conn.subscriptions[sub_id]
-                    
+
             elif cmd == "SEND":
+                if not conn.username:
+                    continue
+
                 dest = headers.get("destination", "")
-                
+
                 # Check room code in destination path
                 # e.g., /app/room/{roomCode}/join
                 parts = dest.split('/')
                 room_code = None
                 action = None
-                
+
                 if len(parts) >= 4 and parts[1] == "app" and parts[2] == "room":
                     room_code = parts[3]
                     action = parts[4] if len(parts) > 4 else None
-                    conn.room_code = room_code
-                
+
                 if not room_code:
                     continue
-                    
+
+                # Enforce room membership on all room SEND operations
+                try:
+                    with db_session() as db:
+                        ensure_room_membership(db, room_code, conn.username)
+                except HTTPException:
+                    err_frame = make_stomp_frame("ERROR", {"message": "Forbidden: not a member of this room"})
+                    await websocket.send_text(err_frame)
+                    continue
+
+                conn.room_code = room_code
+
                 if action == "join":
                     if conn.username:
                         room_manager.add_member(room_code, conn.username)
@@ -1424,6 +1536,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 elif action == "leave":
                     if conn.username:
                         room_manager.remove_member(room_code, conn.username)
+                        await browser_control_plane.handle_user_disconnected(room_code, conn.username)
                         
                         leave_msg = {
                             "sender": "System",
@@ -1469,10 +1582,10 @@ async def websocket_endpoint(websocket: WebSocket):
                             room = db.query(models.Room).filter_by(code=room_code).first()
                             user = db.query(models.User).filter_by(username=conn.username).first()
                             
-                            is_admin = user.role == "ROLE_ADMIN" if user else False
-                            is_creator = room and room.creator.username == conn.username
+                            # Strictly enforce actual room creator (not global ROLE_ADMIN)
+                            is_creator = bool(room and room.creator and room.creator.username == conn.username)
                             
-                            if not (is_creator or is_admin):
+                            if not is_creator:
                                 continue
                                 
                             try:
@@ -1597,13 +1710,13 @@ async def websocket_endpoint(websocket: WebSocket):
                         target_username = parts[5]
                         with db_session() as db:
                             room = db.query(models.Room).filter_by(code=room_code).first()
-                            user = db.query(models.User).filter_by(username=conn.username).first()
+                            is_creator = bool(room and room.creator and room.creator.username == conn.username)
+                            if is_creator:
+                                deactivate_room_membership(db, room_code, target_username)
                             
-                            is_creator = room and room.creator.username == conn.username
-                            is_admin = user.role == "ROLE_ADMIN" if user else False
-                            
-                        if is_creator or is_admin:
+                        if is_creator:
                             room_manager.remove_member(room_code, target_username)
+                            await browser_control_plane.handle_user_kicked(room_code, target_username)
                             
                             # Send kick command on target kick subscription
                             await room_manager.broadcast(f"/topic/room/{room_code}/kick/{target_username}", "kicked")
@@ -1636,6 +1749,7 @@ async def websocket_endpoint(websocket: WebSocket):
             del room_manager.connections[websocket]
             if c.username and c.room_code:
                 room_manager.remove_member(c.room_code, c.username)
+                await browser_control_plane.handle_user_disconnected(c.room_code, c.username)
                 
                 # Broadcast participant update
                 members = list(room_manager.get_members(c.room_code))
@@ -1649,3 +1763,16 @@ async def websocket_endpoint(websocket: WebSocket):
                     "timestamp": datetime.now().isoformat()
                 }
                 await room_manager.broadcast(f"/topic/room/{c.room_code}/chat", json.dumps(leave_msg))
+
+
+app.include_router(
+    build_browser_router(
+        control_plane=browser_control_plane,
+        get_current_user=get_current_user,
+        verify_jwt_fn=verify_jwt,
+        db_session_ctx=db_session,
+        ensure_room_membership_fn=ensure_room_membership,
+        require_room_creator_fn=require_room_creator,
+        get_active_members_fn=get_db_active_members,
+    )
+)
