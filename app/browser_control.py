@@ -922,6 +922,34 @@ def build_browser_router(
                     "message": exc.detail,
                 }))
 
+            MAX_ACTION_QUEUE_SIZE = 100
+            action_queue: list[tuple[bool, dict]] = []
+            action_event = asyncio.Event()
+
+            async def _action_worker() -> None:
+                while True:
+                    await action_event.wait()
+                    action_event.clear()
+                    while action_queue:
+                        req_private, req_payload = action_queue.pop(0)
+                        try:
+                            await control_plane.call_worker(
+                                "POST",
+                                "/internal/sessions/action",
+                                json_body={
+                                    "roomCode": code,
+                                    "hostUsername": host_username,
+                                    "isPrivate": req_private,
+                                    "username": username if req_private else "",
+                                    "actor": username,
+                                    "payload": req_payload,
+                                },
+                            )
+                        except HTTPException as exc:
+                            client_entry.enqueue_control(json.dumps({"type": "ERROR", "message": exc.detail}))
+
+            action_worker_task = asyncio.create_task(_action_worker())
+
             while True:
                 raw = await websocket.receive_text()
                 msg = json.loads(raw)
@@ -951,7 +979,6 @@ def build_browser_router(
 
                 if msg_type == "ACTION":
                     is_private = client_entry.mode == "private"
-                    # Re-check room membership & active controller permission
                     with db_session_ctx() as db:
                         ensure_room_membership_fn(db, code, username)
 
@@ -962,22 +989,35 @@ def build_browser_router(
                         }))
                         continue
 
-                    action_payload = msg.get("payload") or {}
-                    try:
-                        await control_plane.call_worker(
-                            "POST",
-                            "/internal/sessions/action",
-                            json_body={
-                                "roomCode": code,
-                                "hostUsername": host_username,
-                                "isPrivate": is_private,
-                                "username": username if is_private else "",
-                                "actor": username,
-                                "payload": action_payload,
-                            },
+                    action_payload = dict(msg.get("payload") or {})
+                    act_name = action_payload.get("action")
+                    if action_queue and action_queue[-1][0] == is_private:
+                        prev_payload = action_queue[-1][1]
+                        prev_name = prev_payload.get("action")
+                        if act_name == "mouse_move" and prev_name == "mouse_move":
+                            prev_payload["x"] = action_payload.get("x", 0)
+                            prev_payload["y"] = action_payload.get("y", 0)
+                            action_event.set()
+                            continue
+                        if act_name == "wheel" and prev_name == "wheel":
+                            prev_payload["deltaX"] = float(prev_payload.get("deltaX", 0)) + float(action_payload.get("deltaX", 0))
+                            prev_payload["deltaY"] = float(prev_payload.get("deltaY", 0)) + float(action_payload.get("deltaY", 0))
+                            action_event.set()
+                            continue
+                        if act_name == "type_text" and prev_name == "type_text":
+                            prev_payload["text"] = str(prev_payload.get("text", "")) + str(action_payload.get("text", ""))
+                            action_event.set()
+                            continue
+
+                    if len(action_queue) >= MAX_ACTION_QUEUE_SIZE:
+                        drop_idx = next(
+                            (i for i, (_, p) in enumerate(action_queue) if p.get("action") in ("mouse_move", "wheel")),
+                            None,
                         )
-                    except HTTPException as exc:
-                        client_entry.enqueue_control(json.dumps({"type": "ERROR", "message": exc.detail}))
+                        if drop_idx is not None:
+                            action_queue.pop(drop_idx)
+                    action_queue.append((is_private, action_payload))
+                    action_event.set()
                     continue
 
         except asyncio.TimeoutError:
@@ -1000,6 +1040,10 @@ def build_browser_router(
             except Exception:
                 pass
         finally:
+            if "action_worker_task" in locals() and action_worker_task:
+                action_worker_task.cancel()
+            if "action_queue" in locals():
+                action_queue.clear()
             if client_entry:
                 await client_entry.stop_sender()
                 room_set = control_plane.clients.get(code)
