@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import logging
 import math
@@ -72,7 +73,9 @@ VIDEO_FRAME_MAX_PAYLOAD_BYTES = 2 * 1024 * 1024
 VIDEO_FRAME_MAX_PACKET_BYTES = VIDEO_FRAME_MAX_PAYLOAD_BYTES + 1024
 
 
-def parse_binary_video_frame(raw_packet: bytes) -> Optional[tuple[str, bool, str, bytes]]:
+def _unpack_binary_video_frame(
+    raw_packet: bytes,
+) -> Optional[tuple[str, bool, str, str, str, int, int, float, int]]:
     if not isinstance(raw_packet, (bytes, bytearray)):
         return None
     pkt_len = len(raw_packet)
@@ -105,13 +108,43 @@ def parse_binary_video_frame(raw_packet: bytes) -> Optional[tuple[str, bool, str
         off += room_len
         owner_username = bytes(raw_packet[off : off + owner_len]).decode("utf-8") if owner_len else ""
         off += owner_len
-        bytes(raw_packet[off : off + tab_len]).decode("utf-8")
+        tab_id = bytes(raw_packet[off : off + tab_len]).decode("utf-8")
     except UnicodeDecodeError:
         return None
     is_private = bool(flags & 1)
     if is_private and not owner_username:
         return None
+    fmt_str = "webp" if fmt_code == 1 else "jpeg"
+    return room_code, is_private, owner_username, tab_id, fmt_str, width, height, ts_ms, hdr_end
+
+
+def parse_binary_video_frame(raw_packet: bytes) -> Optional[tuple[str, bool, str, bytes]]:
+    unpacked = _unpack_binary_video_frame(raw_packet)
+    if unpacked is None:
+        return None
+    room_code, is_private, owner_username, _tab, _fmt, _w, _h, _ts, _hdr_end = unpacked
     return room_code, is_private, owner_username, bytes(raw_packet)
+
+
+def binary_video_frame_to_legacy_json(raw_packet: bytes) -> Optional[str]:
+    """Convert an SV v1 binary frame to a legacy JSON FRAME payload for pre-Priority-3 control sockets."""
+    unpacked = _unpack_binary_video_frame(raw_packet)
+    if unpacked is None:
+        return None
+    room_code, is_private, owner_username, tab_id, fmt_str, width, height, ts_ms, hdr_end = unpacked
+    b64_data = base64.b64encode(memoryview(raw_packet)[hdr_end:]).decode("ascii")
+    return json.dumps({
+        "type": "FRAME",
+        "roomCode": room_code,
+        "isPrivate": is_private,
+        "ownerUsername": owner_username,
+        "tabId": tab_id,
+        "format": fmt_str,
+        "width": width,
+        "height": height,
+        "timestampMs": ts_ms,
+        "data": b64_data,
+    })
 
 
 def _parse_client_id(raw_val: object) -> Optional[str]:
@@ -161,6 +194,7 @@ class BrowserWSClient:
     username: str
     mode: str = "shared"  # "shared" or "private"
     client_id: Optional[str] = None
+    supports_binary_video: bool = True
     control_queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=256))
     latest_frame: Optional[Union[str, bytes]] = None
     notify_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -653,6 +687,8 @@ class BrowserControlPlane:
         room_clients = self.clients.get(room_code)
         if not room_clients:
             return
+        legacy_json_checked = False
+        legacy_json_payload: Optional[str] = None
         for client in list(room_clients):
             if is_private:
                 if client.username != owner_username or client.mode != "private":
@@ -662,11 +698,24 @@ class BrowserControlPlane:
                     continue
             if _is_video_already_delivered(client, delivered_client_keys, delivered_legacy_keys):
                 continue
+            payload_to_send: Union[str, bytes]
+            if client.supports_binary_video:
+                payload_to_send = frame_bytes
+            else:
+                if not legacy_json_checked:
+                    legacy_json_checked = True
+                    legacy_json_payload = binary_video_frame_to_legacy_json(frame_bytes)
+                if legacy_json_payload is None:
+                    continue
+                payload_to_send = legacy_json_payload
             if client.sender_task is not None:
-                client.enqueue_frame(frame_bytes)
+                client.enqueue_frame(payload_to_send)
             else:
                 try:
-                    await client.websocket.send_bytes(frame_bytes)
+                    if isinstance(payload_to_send, (bytes, bytearray)):
+                        await client.websocket.send_bytes(bytes(payload_to_send))
+                    else:
+                        await client.websocket.send_text(payload_to_send)
                 except Exception:
                     pass
 
@@ -1234,6 +1283,7 @@ def build_browser_router(
 
             mode = "private" if auth_msg.get("mode") == "private" else "shared"
             client_id = _parse_client_id(auth_msg.get("clientId"))
+            supports_binary_video = bool(auth_msg.get("binaryVideo")) or (client_id is not None)
             perms = control_plane.get_or_init_permissions(code, host_username)
 
             room_ctrl_set = control_plane.clients.setdefault(code, set())
@@ -1243,6 +1293,7 @@ def build_browser_router(
                 username=username,
                 mode=mode,
                 client_id=client_id,
+                supports_binary_video=supports_binary_video,
             )
             room_ctrl_set.add(client_entry)
             await _evict_same_client_sockets(room_ctrl_set, client_entry)

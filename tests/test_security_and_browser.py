@@ -1010,3 +1010,84 @@ def test_per_client_identity_dual_tab_legacy_kick_and_reconnect(test_env):
         assert "MAT" not in plane.clients and "MAT" not in plane.video_clients and "MAT" not in plane.audio_clients
 
     asyncio.run(run_matrix())
+
+
+def test_legacy_non_binary_control_client_receives_json_frame_from_sv1(test_env):
+    import asyncio
+    import base64
+    from app.browser_control import (
+        BrowserControlPlane,
+        BrowserWSClient,
+        VIDEO_FRAME_HDR_STRUCT,
+        binary_video_frame_to_legacy_json,
+    )
+
+    client, mod = test_env
+    tok = register_and_login(client, "leg_json_user", "pass1234", "ROLE_ADMIN")
+    room = client.post("/api/rooms", json={"name": "Legacy Compat Room"}, headers={"Authorization": f"Bearer {tok}"}).json()
+    code = room["code"]
+
+    # 1. Verify live /ws-browser/{code} sets supports_binary_video=False for pre-Priority-3 AUTH (no clientId/binaryVideo)
+    #    and supports_binary_video=True when clientId (or binaryVideo) is sent
+    with client.websocket_connect(f"/ws-browser/{code}") as ws_legacy:
+        ws_legacy.send_text(json.dumps({"type": "AUTH", "token": tok, "mode": "shared"}))
+        auth_ok_leg = json.loads(ws_legacy.receive_text())
+        assert auth_ok_leg["type"] == "AUTH_OK"
+        leg_entries = [c for c in mod.browser_control_plane.clients.get(code, set()) if c.client_id is None]
+        assert len(leg_entries) == 1
+        assert leg_entries[0].supports_binary_video is False
+
+    with client.websocket_connect(f"/ws-browser/{code}") as ws_modern:
+        ws_modern.send_text(json.dumps({"type": "AUTH", "token": tok, "mode": "shared", "clientId": "mod-1"}))
+        auth_ok_mod = json.loads(ws_modern.receive_text())
+        assert auth_ok_mod["type"] == "AUTH_OK"
+        mod_entries = [c for c in mod.browser_control_plane.clients.get(code, set()) if c.client_id == "mod-1"]
+        assert len(mod_entries) == 1
+        assert mod_entries[0].supports_binary_video is True
+
+    # 2. Route SV v1 packet to both non-binary legacy control socket and binary-capable control socket
+    raw_jpeg = b"\xff\xd8\xff\xe0LEG_TEST_JPEG\xff\xd9"
+    room_b, owner_b, tab_b = b"LEGR", b"", b"tab-9"
+    pkt = VIDEO_FRAME_HDR_STRUCT.pack(b"SV", 1, 0, 960, 540, 321.5, len(raw_jpeg), len(room_b), len(owner_b), len(tab_b)) + room_b + owner_b + tab_b + raw_jpeg
+    assert binary_video_frame_to_legacy_json(b"bad") is None
+
+    class DualWS:
+        def __init__(self):
+            self.text_msgs: list[str] = []
+            self.bin_msgs: list[bytes] = []
+
+        async def send_text(self, data: str):
+            self.text_msgs.append(data)
+
+        async def send_bytes(self, data: bytes):
+            self.bin_msgs.append(data)
+
+    async def run_compat():
+        plane = BrowserControlPlane()
+        ws_leg = DualWS()
+        ws_mod = DualWS()
+        c_leg = BrowserWSClient(websocket=ws_leg, room_code="LEGR", username="u1", mode="shared", supports_binary_video=False)
+        c_mod = BrowserWSClient(websocket=ws_mod, room_code="LEGR", username="u2", mode="shared", client_id="c2", supports_binary_video=True)
+        plane.clients["LEGR"] = {c_leg, c_mod}
+        c_leg.start_sender()
+        c_mod.start_sender()
+
+        await plane._route_worker_binary_frame(pkt)
+        await asyncio.sleep(0.03)
+        await c_leg.stop_sender()
+        await c_mod.stop_sender()
+
+        assert ws_leg.bin_msgs == []
+        assert len(ws_leg.text_msgs) == 1
+        frame_msg = json.loads(ws_leg.text_msgs[0])
+        assert frame_msg["type"] == "FRAME"
+        assert frame_msg["width"] == 960 and frame_msg["height"] == 540
+        assert frame_msg["tabId"] == "tab-9"
+        assert frame_msg["format"] == "jpeg"
+        assert frame_msg["timestampMs"] == 321.5
+        assert base64.b64decode(frame_msg["data"]) == raw_jpeg
+
+        assert ws_mod.bin_msgs == [pkt]
+        assert ws_mod.text_msgs == []
+
+    asyncio.run(run_compat())
