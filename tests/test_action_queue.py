@@ -127,3 +127,68 @@ def test_membership_revocation_blocks_immediately():
     with pytest.raises(PermissionError):
         ensure_membership()
     assert len(q) == 1
+
+
+def test_control_plane_dispatch_ws_and_http_fallback_same_action_id():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from app.browser_control import BrowserControlPlane
+
+    async def _run():
+        cp = BrowserControlPlane()
+        sent_ws = []
+        called_http = []
+
+        class FakeWS:
+            async def send(self, text: str):
+                import json
+                msg = json.loads(text)
+                sent_ws.append(msg)
+                # Resolve ACK immediately on next tick
+                fut = cp._pending_ws_actions.get(msg["actionId"])
+                if fut and not fut.done():
+                    fut.set_result({"type": "ACTION_ACK", "actionId": msg["actionId"], "ok": True, "status": 200})
+
+        cp._worker_events_ws = FakeWS()
+        res1 = await cp.dispatch_action(
+            room_code="R1",
+            host_username="host",
+            is_private=False,
+            username="",
+            actor="host",
+            payload={"action": "click", "x": 10, "y": 20},
+        )
+        assert res1["ok"] is True
+        assert len(sent_ws) == 1
+        assert sent_ws[0]["actionId"]
+
+        # Simulate WS disconnect mid-send -> HTTP fallback must reuse same actionId and includeState=False
+        class BrokenWS:
+            async def send(self, _text: str):
+                raise ConnectionError("ws dropped")
+
+        async def fake_call_worker(method: str, path: str, json_body=None, params=None):
+            called_http.append((method, path, json_body))
+            return {"result": {"ok": True}}
+
+        cp._worker_events_ws = BrokenWS()
+        cp.call_worker = fake_call_worker
+        res2 = await cp.dispatch_action(
+            room_code="R1",
+            host_username="host",
+            is_private=False,
+            username="",
+            actor="host",
+            payload={"action": "type_text", "text": "hi"},
+        )
+        assert res2["result"]["ok"] is True
+        assert len(called_http) == 1
+        assert called_http[0][2]["actionId"]
+        assert called_http[0][2]["includeState"] is False
+
+    loop = asyncio.SelectorEventLoop()
+    try:
+        loop.run_until_complete(_run())
+    finally:
+        loop.close()

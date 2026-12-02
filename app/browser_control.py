@@ -1,10 +1,12 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import struct
+import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 
 import httpx
 import websockets
@@ -62,23 +64,117 @@ class RoomBrowserPermissions:
         }
 
 
+VIDEO_FRAME_MAGIC = b"SV"
+VIDEO_FRAME_VERSION = 1
+VIDEO_FRAME_HDR_STRUCT = struct.Struct("!2sBBHHdIBBB")
+VIDEO_FRAME_HDR_SIZE = VIDEO_FRAME_HDR_STRUCT.size  # 23 bytes
+VIDEO_FRAME_MAX_PAYLOAD_BYTES = 2 * 1024 * 1024
+VIDEO_FRAME_MAX_PACKET_BYTES = VIDEO_FRAME_MAX_PAYLOAD_BYTES + 1024
+
+
+def parse_binary_video_frame(raw_packet: bytes) -> Optional[tuple[str, bool, str, bytes]]:
+    if not isinstance(raw_packet, (bytes, bytearray)):
+        return None
+    pkt_len = len(raw_packet)
+    if pkt_len < VIDEO_FRAME_HDR_SIZE or pkt_len > VIDEO_FRAME_MAX_PACKET_BYTES:
+        return None
+    magic, version, flags, width, height, ts_ms, payload_len, room_len, owner_len, tab_len = (
+        VIDEO_FRAME_HDR_STRUCT.unpack_from(raw_packet, 0)
+    )
+    if magic != VIDEO_FRAME_MAGIC or version != VIDEO_FRAME_VERSION:
+        return None
+    if flags & 0xF8:
+        return None
+    fmt_code = (flags >> 1) & 0x03
+    if fmt_code not in (0, 1):
+        return None
+    if width < 1 or width > 4096 or height < 1 or height > 4096:
+        return None
+    if not math.isfinite(ts_ms) or ts_ms < 0.0:
+        return None
+    if payload_len < 1 or payload_len > VIDEO_FRAME_MAX_PAYLOAD_BYTES:
+        return None
+    if room_len < 1 or tab_len < 1:
+        return None
+    hdr_end = VIDEO_FRAME_HDR_SIZE + room_len + owner_len + tab_len
+    if hdr_end + payload_len != pkt_len:
+        return None
+    off = VIDEO_FRAME_HDR_SIZE
+    try:
+        room_code = bytes(raw_packet[off : off + room_len]).decode("utf-8")
+        off += room_len
+        owner_username = bytes(raw_packet[off : off + owner_len]).decode("utf-8") if owner_len else ""
+        off += owner_len
+        bytes(raw_packet[off : off + tab_len]).decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    is_private = bool(flags & 1)
+    if is_private and not owner_username:
+        return None
+    return room_code, is_private, owner_username, bytes(raw_packet)
+
+
+def _parse_client_id(raw_val: object) -> Optional[str]:
+    if not isinstance(raw_val, str):
+        return None
+    cleaned = raw_val.strip()
+    if not cleaned:
+        return None
+    return cleaned[:128]
+
+
+def _is_video_already_delivered(
+    client: "BrowserWSClient",
+    delivered_client_keys: set[tuple[str, str, str]],
+    delivered_legacy_keys: set[tuple[str, str]],
+) -> bool:
+    if client.client_id is not None:
+        return (client.username, client.mode, client.client_id) in delivered_client_keys
+    return (client.username, client.mode) in delivered_legacy_keys
+
+
+async def _evict_same_client_sockets(
+    room_set: set["BrowserWSClient"],
+    new_entry: "BrowserWSClient",
+) -> None:
+    """Close any prior socket in the same pool for (username, client_id) to prevent duplicate delivery on rapid reconnect."""
+    if not new_entry.client_id:
+        return
+    for existing in list(room_set):
+        if (
+            existing is not new_entry
+            and existing.username == new_entry.username
+            and existing.client_id == new_entry.client_id
+        ):
+            room_set.discard(existing)
+            await existing.stop_sender()
+            try:
+                await existing.websocket.close(code=1000)
+            except Exception:
+                pass
+
+
 @dataclass(eq=False)
 class BrowserWSClient:
     websocket: WebSocket
     room_code: str
     username: str
     mode: str = "shared"  # "shared" or "private"
+    client_id: Optional[str] = None
     control_queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=256))
-    latest_frame: Optional[str] = None
+    latest_frame: Optional[Union[str, bytes]] = None
     notify_event: asyncio.Event = field(default_factory=asyncio.Event)
     sender_task: Optional[asyncio.Task] = None
     dropped_frames: int = 0
+    alive: bool = True
 
     def start_sender(self) -> None:
+        self.alive = True
         if self.sender_task is None:
             self.sender_task = asyncio.create_task(self._sender_loop())
 
     async def stop_sender(self) -> None:
+        self.alive = False
         if self.sender_task:
             self.sender_task.cancel()
             try:
@@ -99,10 +195,10 @@ class BrowserWSClient:
             pass
         self.notify_event.set()
 
-    def enqueue_frame(self, frame_text: str) -> None:
+    def enqueue_frame(self, frame_payload: Union[str, bytes]) -> None:
         if self.latest_frame is not None:
             self.dropped_frames += 1
-        self.latest_frame = frame_text
+        self.latest_frame = frame_payload
         self.notify_event.set()
 
     async def _sender_loop(self) -> None:
@@ -117,9 +213,12 @@ class BrowserWSClient:
                     await self.websocket.send_text(msg_text)
 
                 if self.latest_frame is not None:
-                    frame_text = self.latest_frame
+                    frame_payload = self.latest_frame
                     self.latest_frame = None
-                    await self.websocket.send_text(frame_text)
+                    if isinstance(frame_payload, (bytes, bytearray)):
+                        await self.websocket.send_bytes(bytes(frame_payload))
+                    else:
+                        await self.websocket.send_text(frame_payload)
 
                 # Re-check in case new items arrived while awaiting send_text
                 if not self.control_queue.empty() or self.latest_frame is not None:
@@ -128,6 +227,8 @@ class BrowserWSClient:
             pass
         except Exception:
             pass
+        finally:
+            self.alive = False
 
 
 @dataclass(eq=False)
@@ -136,7 +237,7 @@ class BrowserAudioClient:
     room_code: str
     username: str
     mode: str = "shared"  # "shared" or "private"
-    audio_queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=32))
+    audio_queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=48))
     sender_task: Optional[asyncio.Task] = None
     dropped_packets: int = 0
 
@@ -193,12 +294,18 @@ class BrowserControlPlane:
     def __init__(self):
         self.permissions: dict[str, RoomBrowserPermissions] = {}
         self.clients: dict[str, set[BrowserWSClient]] = {}
+        self.video_clients: dict[str, set[BrowserWSClient]] = {}
         self.audio_clients: dict[str, set[BrowserAudioClient]] = {}
         self._worker_task: Optional[asyncio.Task] = None
+        self._worker_video_task: Optional[asyncio.Task] = None
         self._worker_audio_task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
         self._http_client: Optional[httpx.AsyncClient] = None
         self._http_client_lock: Optional[asyncio.Lock] = None
+        self._worker_events_ws = None
+        self._worker_video_ws = None
+        self._pending_ws_actions: dict[str, asyncio.Future] = {}
+        self.invalid_binary_frames: int = 0
 
     def _build_http_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -264,6 +371,8 @@ class BrowserControlPlane:
             self._http_client = None
         if self._worker_task is None:
             self._worker_task = asyncio.create_task(self._worker_events_loop())
+        if self._worker_video_task is None:
+            self._worker_video_task = asyncio.create_task(self._worker_video_loop())
         if self._worker_audio_task is None:
             self._worker_audio_task = asyncio.create_task(self._worker_audio_loop())
 
@@ -276,6 +385,13 @@ class BrowserControlPlane:
             except asyncio.CancelledError:
                 pass
             self._worker_task = None
+        if self._worker_video_task:
+            self._worker_video_task.cancel()
+            try:
+                await self._worker_video_task
+            except asyncio.CancelledError:
+                pass
+            self._worker_video_task = None
         if self._worker_audio_task:
             self._worker_audio_task.cancel()
             try:
@@ -301,18 +417,35 @@ class BrowserControlPlane:
             worker_http = get_worker_url()
             ws_url = worker_http.replace("https://", "wss://").replace("http://", "ws://") + "/internal/events"
             try:
-                async with websockets.connect(
-                    ws_url,
-                    additional_headers={"X-Worker-Secret": secret},
-                    ping_interval=15,
-                    ping_timeout=10,
-                ) as ws:
-                    logger.info("Connected to local browser worker event stream.")
-                    await self.broadcast_worker_status(connected=True)
-                    while not self._stop_event.is_set():
-                        raw = await ws.recv()
-                        msg = json.loads(raw)
-                        await self._route_worker_event(msg, raw_text=raw if isinstance(raw, str) else None)
+                try:
+                    async with websockets.connect(
+                        ws_url,
+                        additional_headers={"X-Worker-Secret": secret},
+                        ping_interval=15,
+                        ping_timeout=10,
+                    ) as ws:
+                        self._worker_events_ws = ws
+                        logger.info("Connected to local browser worker event stream.")
+                        await self.broadcast_worker_status(connected=True)
+                        while not self._stop_event.is_set():
+                            raw = await ws.recv()
+                            if isinstance(raw, (bytes, bytearray)):
+                                await self._route_worker_binary_frame(bytes(raw))
+                                continue
+                            msg = json.loads(raw)
+                            if msg.get("type") == "ACTION_ACK":
+                                aid = msg.get("actionId")
+                                fut = self._pending_ws_actions.pop(aid, None) if aid else None
+                                if fut is not None and not fut.done():
+                                    fut.set_result(msg)
+                                continue
+                            await self._route_worker_event(msg, raw_text=raw if isinstance(raw, str) else None)
+                finally:
+                    self._worker_events_ws = None
+                    for aid, fut in list(self._pending_ws_actions.items()):
+                        self._pending_ws_actions.pop(aid, None)
+                        if not fut.done():
+                            fut.set_exception(ConnectionError("Browser worker event bridge disconnected"))
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -320,7 +453,57 @@ class BrowserControlPlane:
                 await self.broadcast_worker_status(connected=False, message="Browser worker disconnected; reconnecting...")
                 await asyncio.sleep(2.0)
 
+    async def _worker_video_loop(self) -> None:
+        while not self._stop_event.is_set():
+            secret = get_worker_secret()
+            if not secret:
+                await asyncio.sleep(2.0)
+                continue
+            worker_http = get_worker_url()
+            ws_url = worker_http.replace("https://", "wss://").replace("http://", "ws://") + "/internal/video"
+            try:
+                try:
+                    async with websockets.connect(
+                        ws_url,
+                        additional_headers={"X-Worker-Secret": secret},
+                        ping_interval=15,
+                        ping_timeout=10,
+                    ) as ws:
+                        self._worker_video_ws = ws
+                        logger.info("Connected to local browser worker dedicated video stream.")
+                        while not self._stop_event.is_set():
+                            raw = await ws.recv()
+                            if isinstance(raw, (bytes, bytearray)):
+                                await self._route_worker_binary_frame(bytes(raw))
+                            elif isinstance(raw, str):
+                                try:
+                                    msg = json.loads(raw)
+                                    await self._route_worker_event(msg, raw_text=raw)
+                                except Exception:
+                                    pass
+                finally:
+                    self._worker_video_ws = None
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.debug(f"Browser worker video bridge disconnected: {exc}")
+                await asyncio.sleep(2.0)
+
+    async def _reset_connected_audio_clients(self) -> None:
+        reset_pkt = struct.pack("!BId", 2, 0, 0.0)
+        for room_clients in list(self.audio_clients.values()):
+            for client in list(room_clients):
+                client.clear_queue()
+                if client.sender_task is not None:
+                    client.enqueue_audio(reset_pkt)
+                else:
+                    try:
+                        await client.websocket.send_bytes(reset_pkt)
+                    except Exception:
+                        pass
+
     async def _worker_audio_loop(self) -> None:
+        had_connection = False
         while not self._stop_event.is_set():
             secret = get_worker_secret()
             if not secret:
@@ -336,35 +519,62 @@ class BrowserControlPlane:
                     ping_timeout=10,
                 ) as ws:
                     logger.info("Connected to local browser worker audio stream.")
+                    if had_connection:
+                        await self._reset_connected_audio_clients()
+                    had_connection = True
                     while not self._stop_event.is_set():
                         raw = await ws.recv()
                         if not isinstance(raw, (bytes, bytearray)) or len(raw) < 2:
                             continue
                         (hdr_len,) = struct.unpack("!H", raw[:2])
-                        if len(raw) < 2 + hdr_len:
-                            continue
-                        meta = json.loads(raw[2 : 2 + hdr_len].decode("utf-8"))
-                        opus_bytes = bytes(raw[2 + hdr_len :])
-                        await self._route_worker_audio(meta, opus_bytes)
+                        if hdr_len == 0xFFFF and len(raw) >= 18:
+                            ver, flags, seq, ts_ms, room_len, owner_len = struct.unpack("!BBIdBB", raw[2:18])
+                            off = 18
+                            if ver != 1 or len(raw) < off + room_len + owner_len:
+                                continue
+                            room_code = bytes(raw[off : off + room_len]).decode("utf-8")
+                            off += room_len
+                            owner_username = bytes(raw[off : off + owner_len]).decode("utf-8") if owner_len else ""
+                            off += owner_len
+                            await self._route_worker_audio_fields(
+                                room_code=room_code,
+                                is_private=bool(flags & 1),
+                                owner_username=owner_username,
+                                is_reset=bool(flags & 2),
+                                seq=seq,
+                                ts_ms=ts_ms,
+                                opus_bytes=bytes(raw[off:]),
+                            )
+                        else:
+                            if len(raw) < 2 + hdr_len:
+                                continue
+                            meta = json.loads(raw[2 : 2 + hdr_len].decode("utf-8"))
+                            opus_bytes = bytes(raw[2 + hdr_len :])
+                            await self._route_worker_audio(meta, opus_bytes)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
                 logger.debug(f"Browser worker audio bridge disconnected: {exc}")
                 await asyncio.sleep(2.0)
 
-    async def _route_worker_audio(self, meta: dict, opus_bytes: bytes) -> None:
-        room_code = meta.get("roomCode")
+    async def _route_worker_audio_fields(
+        self,
+        *,
+        room_code: str,
+        is_private: bool,
+        owner_username: str,
+        is_reset: bool,
+        seq: int,
+        ts_ms: float,
+        opus_bytes: bytes,
+    ) -> None:
         if not room_code:
             return
         room_audio_clients = self.audio_clients.get(room_code)
         if not room_audio_clients:
             return
-        is_private = bool(meta.get("isPrivate", False))
-        owner_username = meta.get("ownerUsername", "")
-        msg_type = 2 if meta.get("reset") else 1
-        seq = int(meta.get("seq", 0)) & 0xFFFFFFFF
-        ts_ms = float(meta.get("tsMs", 0.0))
-        packet = struct.pack("!BId", msg_type, seq, ts_ms) + opus_bytes
+        msg_type = 2 if is_reset else 1
+        packet = struct.pack("!BId", msg_type, seq & 0xFFFFFFFF, float(ts_ms)) + opus_bytes
 
         for client in list(room_audio_clients):
             if is_private:
@@ -380,6 +590,17 @@ class BrowserControlPlane:
                     await client.websocket.send_bytes(packet)
                 except Exception:
                     pass
+
+    async def _route_worker_audio(self, meta: dict, opus_bytes: bytes) -> None:
+        await self._route_worker_audio_fields(
+            room_code=meta.get("roomCode", ""),
+            is_private=bool(meta.get("isPrivate", False)),
+            owner_username=meta.get("ownerUsername", ""),
+            is_reset=bool(meta.get("reset", False)),
+            seq=int(meta.get("seq", 0)),
+            ts_ms=float(meta.get("tsMs", 0.0)),
+            opus_bytes=opus_bytes,
+        )
 
     async def broadcast_worker_status(self, connected: bool, message: str = "") -> None:
         payload = json.dumps({
@@ -397,6 +618,58 @@ class BrowserControlPlane:
                     except Exception:
                         pass
 
+    async def _route_worker_binary_frame(self, raw_packet: bytes) -> None:
+        parsed = parse_binary_video_frame(raw_packet)
+        if parsed is None:
+            self.invalid_binary_frames += 1
+            return
+        room_code, is_private, owner_username, frame_bytes = parsed
+
+        delivered_client_keys: set[tuple[str, str, str]] = set()
+        delivered_legacy_keys: set[tuple[str, str]] = set()
+        room_video_clients = self.video_clients.get(room_code)
+        if room_video_clients:
+            for vclient in list(room_video_clients):
+                if not vclient.alive:
+                    continue
+                if is_private:
+                    if vclient.username != owner_username or vclient.mode != "private":
+                        continue
+                else:
+                    if vclient.mode != "shared":
+                        continue
+                if vclient.client_id is not None:
+                    delivered_client_keys.add((vclient.username, vclient.mode, vclient.client_id))
+                else:
+                    delivered_legacy_keys.add((vclient.username, vclient.mode))
+                if vclient.sender_task is not None:
+                    vclient.enqueue_frame(frame_bytes)
+                else:
+                    try:
+                        await vclient.websocket.send_bytes(frame_bytes)
+                    except Exception:
+                        vclient.alive = False
+
+        room_clients = self.clients.get(room_code)
+        if not room_clients:
+            return
+        for client in list(room_clients):
+            if is_private:
+                if client.username != owner_username or client.mode != "private":
+                    continue
+            else:
+                if client.mode != "shared":
+                    continue
+            if _is_video_already_delivered(client, delivered_client_keys, delivered_legacy_keys):
+                continue
+            if client.sender_task is not None:
+                client.enqueue_frame(frame_bytes)
+            else:
+                try:
+                    await client.websocket.send_bytes(frame_bytes)
+                except Exception:
+                    pass
+
     async def _route_worker_event(self, msg: dict, raw_text: Optional[str] = None) -> None:
         room_code = msg.get("roomCode")
         if not room_code:
@@ -404,10 +677,6 @@ class BrowserControlPlane:
         is_private = bool(msg.get("isPrivate", False))
         owner_username = msg.get("ownerUsername", "")
         msg_type = msg.get("type", "")
-
-        room_clients = self.clients.get(room_code)
-        if not room_clients:
-            return
 
         # Enrich shared STATE with authoritative room permissions
         if msg_type == "STATE" and not is_private:
@@ -421,6 +690,36 @@ class BrowserControlPlane:
         else:
             encoded = json.dumps(msg)
 
+        delivered_client_keys: set[tuple[str, str, str]] = set()
+        delivered_legacy_keys: set[tuple[str, str]] = set()
+        if msg_type == "FRAME":
+            room_video_clients = self.video_clients.get(room_code)
+            if room_video_clients:
+                for vclient in list(room_video_clients):
+                    if not vclient.alive:
+                        continue
+                    if is_private:
+                        if vclient.username != owner_username or vclient.mode != "private":
+                            continue
+                    else:
+                        if vclient.mode != "shared":
+                            continue
+                    if vclient.client_id is not None:
+                        delivered_client_keys.add((vclient.username, vclient.mode, vclient.client_id))
+                    else:
+                        delivered_legacy_keys.add((vclient.username, vclient.mode))
+                    if vclient.sender_task is not None:
+                        vclient.enqueue_frame(encoded)
+                    else:
+                        try:
+                            await vclient.websocket.send_text(encoded)
+                        except Exception:
+                            vclient.alive = False
+
+        room_clients = self.clients.get(room_code)
+        if not room_clients:
+            return
+
         for client in list(room_clients):
             if is_private:
                 # Strict isolation: private events ONLY go to that user's private view
@@ -433,6 +732,11 @@ class BrowserControlPlane:
                 if msg_type == "DOWNLOAD_EVENT" and msg.get("status") == "ready":
                     if client.username != msg.get("actor"):
                         continue
+
+            if msg_type == "FRAME" and _is_video_already_delivered(
+                client, delivered_client_keys, delivered_legacy_keys
+            ):
+                continue
 
             if client.sender_task is not None:
                 if msg_type == "FRAME":
@@ -478,25 +782,17 @@ class BrowserControlPlane:
             await self._sync_download_perms_to_worker(room_code, perms)
             await self.broadcast_permissions(room_code)
 
-        # Close kicked user's browser websockets and private session
-        room_clients = self.clients.get(room_code, set())
-        for client in list(room_clients):
-            if client.username == username:
-                room_clients.discard(client)
-                await client.stop_sender()
-                try:
-                    await client.websocket.close(code=1008)
-                except Exception:
-                    pass
-        room_audio_clients = self.audio_clients.get(room_code, set())
-        for aclient in list(room_audio_clients):
-            if aclient.username == username:
-                room_audio_clients.discard(aclient)
-                await aclient.stop_sender()
-                try:
-                    await aclient.websocket.close(code=1008)
-                except Exception:
-                    pass
+        # Close kicked user's browser, video, and audio websockets and private session
+        for pool in (self.clients, self.video_clients, self.audio_clients):
+            room_set = pool.get(room_code, set())
+            for member in list(room_set):
+                if member.username == username:
+                    room_set.discard(member)
+                    await member.stop_sender()
+                    try:
+                        await member.websocket.close(code=1008)
+                    except Exception:
+                        pass
         try:
             await self.call_worker(
                 "DELETE",
@@ -508,20 +804,14 @@ class BrowserControlPlane:
 
     async def close_room(self, room_code: str) -> None:
         self.permissions.pop(room_code, None)
-        room_clients = self.clients.pop(room_code, set())
-        for client in list(room_clients):
-            await client.stop_sender()
-            try:
-                await client.websocket.close(code=1000)
-            except Exception:
-                pass
-        room_audio_clients = self.audio_clients.pop(room_code, set())
-        for aclient in list(room_audio_clients):
-            await aclient.stop_sender()
-            try:
-                await aclient.websocket.close(code=1000)
-            except Exception:
-                pass
+        for pool in (self.clients, self.video_clients, self.audio_clients):
+            room_set = pool.pop(room_code, set())
+            for member in list(room_set):
+                await member.stop_sender()
+                try:
+                    await member.websocket.close(code=1000)
+                except Exception:
+                    pass
         try:
             await self.call_worker("DELETE", f"/internal/sessions/{room_code}")
         except Exception:
@@ -578,6 +868,64 @@ class BrowserControlPlane:
 
         return resp.json()
 
+    async def dispatch_action(
+        self,
+        *,
+        room_code: str,
+        host_username: str,
+        is_private: bool,
+        username: str,
+        actor: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        action_id = uuid.uuid4().hex
+        ws = self._worker_events_ws
+        if ws is not None:
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future = loop.create_future()
+            self._pending_ws_actions[action_id] = fut
+            try:
+                await ws.send(json.dumps({
+                    "type": "ACTION",
+                    "actionId": action_id,
+                    "roomCode": room_code,
+                    "hostUsername": host_username,
+                    "isPrivate": is_private,
+                    "username": username,
+                    "actor": actor,
+                    "payload": payload,
+                }))
+                ack = await asyncio.wait_for(fut, timeout=25.0)
+                if ack.get("ok"):
+                    return ack
+                raise HTTPException(
+                    status_code=int(ack.get("status") or 400),
+                    detail=ack.get("error") or "Browser action failed",
+                )
+            except HTTPException:
+                raise
+            except (ConnectionError, asyncio.TimeoutError, websockets.WebSocketException):
+                pass
+            except Exception:
+                pass
+            finally:
+                self._pending_ws_actions.pop(action_id, None)
+
+        return await self.call_worker(
+            "POST",
+            "/internal/sessions/action",
+            json_body={
+                "roomCode": room_code,
+                "hostUsername": host_username,
+                "isPrivate": is_private,
+                "username": username,
+                "actor": actor,
+                "payload": payload,
+                "actionId": action_id,
+                "includeState": False,
+            },
+        )
+
 
 class ControlGrantRequest(BaseModel):
     targetUsername: str
@@ -624,6 +972,10 @@ def build_browser_router(
     get_active_members_fn: Callable[[Any, str], set[str]],
 ) -> APIRouter:
     router = APIRouter()
+
+    def _check_membership_sync(room_code: str, uname: str) -> None:
+        with db_session_ctx() as db:
+            ensure_room_membership_fn(db, room_code, uname)
 
     @router.post("/api/rooms/{code}/browser/session")
     async def ensure_browser_session(
@@ -881,22 +1233,29 @@ def build_browser_router(
                 host_username = room.creator.username
 
             mode = "private" if auth_msg.get("mode") == "private" else "shared"
+            client_id = _parse_client_id(auth_msg.get("clientId"))
             perms = control_plane.get_or_init_permissions(code, host_username)
 
+            room_ctrl_set = control_plane.clients.setdefault(code, set())
             client_entry = BrowserWSClient(
                 websocket=websocket,
                 room_code=code,
                 username=username,
                 mode=mode,
+                client_id=client_id,
             )
-            control_plane.clients.setdefault(code, set()).add(client_entry)
+            room_ctrl_set.add(client_entry)
+            await _evict_same_client_sockets(room_ctrl_set, client_entry)
 
-            await websocket.send_text(json.dumps({
+            auth_ok_payload: dict[str, Any] = {
                 "type": "AUTH_OK",
                 "username": username,
                 "mode": mode,
                 "permissions": perms.to_dict(),
-            }))
+            }
+            if client_id is not None:
+                auth_ok_payload["clientId"] = client_id
+            await websocket.send_text(json.dumps(auth_ok_payload))
             client_entry.start_sender()
 
             # Send initial session snapshot + trigger single frame
@@ -933,17 +1292,13 @@ def build_browser_router(
                     while action_queue:
                         req_private, req_payload = action_queue.pop(0)
                         try:
-                            await control_plane.call_worker(
-                                "POST",
-                                "/internal/sessions/action",
-                                json_body={
-                                    "roomCode": code,
-                                    "hostUsername": host_username,
-                                    "isPrivate": req_private,
-                                    "username": username if req_private else "",
-                                    "actor": username,
-                                    "payload": req_payload,
-                                },
+                            await control_plane.dispatch_action(
+                                room_code=code,
+                                host_username=host_username,
+                                is_private=req_private,
+                                username=username if req_private else "",
+                                actor=username,
+                                payload=req_payload,
                             )
                         except HTTPException as exc:
                             client_entry.enqueue_control(json.dumps({"type": "ERROR", "message": exc.detail}))
@@ -979,8 +1334,7 @@ def build_browser_router(
 
                 if msg_type == "ACTION":
                     is_private = client_entry.mode == "private"
-                    with db_session_ctx() as db:
-                        ensure_room_membership_fn(db, code, username)
+                    await asyncio.to_thread(_check_membership_sync, code, username)
 
                     if not is_private and perms.controller_username != username:
                         client_entry.enqueue_control(json.dumps({
@@ -1049,6 +1403,8 @@ def build_browser_router(
                 room_set = control_plane.clients.get(code)
                 if room_set:
                     room_set.discard(client_entry)
+                    if not room_set:
+                        control_plane.clients.pop(code, None)
                 # Only revert control if user has no remaining shared browser WS in this room
                 still_connected = any(
                     c.username == client_entry.username
@@ -1056,6 +1412,78 @@ def build_browser_router(
                 )
                 if not still_connected:
                     await control_plane.handle_user_disconnected(code, client_entry.username)
+
+    @router.websocket("/ws-browser/{code}/video")
+    async def browser_video_websocket(websocket: WebSocket, code: str):
+        await websocket.accept()
+        video_entry: Optional[BrowserWSClient] = None
+        try:
+            raw_auth = await asyncio.wait_for(websocket.receive_text(), timeout=8.0)
+            auth_msg = json.loads(raw_auth)
+            if auth_msg.get("type") != "AUTH" or not auth_msg.get("token"):
+                await websocket.send_text(json.dumps({"type": "ERROR", "message": "Authentication required"}))
+                await websocket.close(code=1008)
+                return
+
+            username = verify_jwt_fn(auth_msg["token"])
+            await asyncio.to_thread(_check_membership_sync, code, username)
+
+            mode = "private" if auth_msg.get("mode") == "private" else "shared"
+            client_id = _parse_client_id(auth_msg.get("clientId"))
+            room_vid_set = control_plane.video_clients.setdefault(code, set())
+            video_entry = BrowserWSClient(
+                websocket=websocket,
+                room_code=code,
+                username=username,
+                mode=mode,
+                client_id=client_id,
+            )
+            room_vid_set.add(video_entry)
+            await _evict_same_client_sockets(room_vid_set, video_entry)
+            video_auth_payload: dict[str, Any] = {
+                "type": "VIDEO_AUTH_OK",
+                "username": username,
+                "mode": mode,
+            }
+            if client_id is not None:
+                video_auth_payload["clientId"] = client_id
+            await websocket.send_text(json.dumps(video_auth_payload))
+            video_entry.start_sender()
+
+            while True:
+                raw = await websocket.receive_text()
+                msg = json.loads(raw)
+                if msg.get("type") == "SET_MODE":
+                    new_mode = "private" if msg.get("mode") == "private" else "shared"
+                    video_entry.mode = new_mode
+                    video_entry.latest_frame = None
+        except asyncio.TimeoutError:
+            try:
+                await websocket.close(code=1008)
+            except Exception:
+                pass
+        except WebSocketDisconnect:
+            pass
+        except HTTPException as exc:
+            try:
+                await websocket.send_text(json.dumps({"type": "ERROR", "message": exc.detail}))
+                await websocket.close(code=1008)
+            except Exception:
+                pass
+        except Exception as exc:
+            try:
+                await websocket.send_text(json.dumps({"type": "ERROR", "message": str(exc)}))
+                await websocket.close(code=1008)
+            except Exception:
+                pass
+        finally:
+            if video_entry:
+                await video_entry.stop_sender()
+                room_set = control_plane.video_clients.get(code)
+                if room_set:
+                    room_set.discard(video_entry)
+                    if not room_set:
+                        control_plane.video_clients.pop(code, None)
 
     @router.websocket("/ws-browser/{code}/audio")
     async def browser_audio_websocket(websocket: WebSocket, code: str):
@@ -1070,8 +1498,7 @@ def build_browser_router(
                 return
 
             username = verify_jwt_fn(auth_msg["token"])
-            with db_session_ctx() as db:
-                ensure_room_membership_fn(db, code, username)
+            await asyncio.to_thread(_check_membership_sync, code, username)
 
             mode = "private" if auth_msg.get("mode") == "private" else "shared"
             audio_entry = BrowserAudioClient(
@@ -1121,5 +1548,7 @@ def build_browser_router(
                 room_set = control_plane.audio_clients.get(code)
                 if room_set:
                     room_set.discard(audio_entry)
+                    if not room_set:
+                        control_plane.audio_clients.pop(code, None)
 
     return router

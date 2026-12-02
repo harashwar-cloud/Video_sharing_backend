@@ -587,3 +587,426 @@ def test_browser_audio_websocket_auth_isolation_and_routing(test_env):
         assert len(ws_other_room.sent) == 0
 
     asyncio.run(run_routing())
+
+
+def test_worker_audio_binary_v2_and_reconnect_reset():
+    import asyncio
+    import struct
+    from app.browser_control import BrowserAudioClient, BrowserControlPlane
+
+    class DummyAudioWS:
+        def __init__(self):
+            self.sent: list[bytes] = []
+
+        async def send_bytes(self, data: bytes):
+            self.sent.append(data)
+
+    async def run_v2():
+        plane = BrowserControlPlane()
+        ws = DummyAudioWS()
+        client = BrowserAudioClient(websocket=ws, room_code="V2R", username="u1", mode="shared")
+        plane.audio_clients["V2R"] = {client}
+        client.start_sender()
+
+        # Simulate queue reset broadcast upon worker audio bridge reconnect
+        client.enqueue_audio(struct.pack("!BId", 1, 99, 5000.0) + b"\x01\x02")
+        await plane._reset_connected_audio_clients()
+        await asyncio.sleep(0.03)
+        assert len(ws.sent) >= 1
+        assert ws.sent[-1][0] == 2  # reset packet (stale queued packet cleared or followed by reset)
+
+        # Decode binary v2 packet as worker emits it
+        room_b = b"V2R"
+        owner_b = b""
+        pkt = (
+            struct.pack("!HBBIdBB", 0xFFFF, 1, 0, 42, 7777.25, len(room_b), len(owner_b))
+            + room_b
+            + owner_b
+            + b"\xde\xad\xbe\xef"
+        )
+        ver, flags, seq, ts_ms, rlen, olen = struct.unpack("!BBIdBB", pkt[2:18])
+        assert ver == 1
+        off = 18
+        rc = bytes(pkt[off : off + rlen]).decode("utf-8")
+        off += rlen + olen
+        await plane._route_worker_audio_fields(
+            room_code=rc,
+            is_private=bool(flags & 1),
+            owner_username="",
+            is_reset=bool(flags & 2),
+            seq=seq,
+            ts_ms=ts_ms,
+            opus_bytes=bytes(pkt[off:]),
+        )
+        await asyncio.sleep(0.03)
+        await client.stop_sender()
+
+        last_pkt = ws.sent[-1]
+        mt, out_seq, out_ts = struct.unpack("!BId", last_pkt[:13])
+        assert mt == 1 and out_seq == 42 and out_ts == 7777.25
+        assert last_pkt[13:] == b"\xde\xad\xbe\xef"
+
+    asyncio.run(run_v2())
+
+
+def test_binary_video_frame_validation_isolation_and_legacy_fallback():
+    import asyncio
+    import struct
+    from app.browser_control import (
+        BrowserControlPlane,
+        BrowserWSClient,
+        VIDEO_FRAME_HDR_STRUCT,
+        VIDEO_FRAME_MAX_PAYLOAD_BYTES,
+        parse_binary_video_frame,
+    )
+
+    def make_pkt(
+        magic=b"SV",
+        ver=1,
+        flags=0,
+        w=960,
+        h=540,
+        ts=1234.5,
+        room=b"BINR",
+        owner=b"",
+        tab=b"tab-1",
+        jpeg=b"\xff\xd8\xff\xe0TESTJPEG",
+        declared_len=None,
+    ):
+        plen = len(jpeg) if declared_len is None else declared_len
+        hdr = VIDEO_FRAME_HDR_STRUCT.pack(magic, ver, flags, w, h, ts, plen, len(room), len(owner), len(tab))
+        return hdr + room + owner + tab + jpeg
+
+    # Malformed / truncated / oversized / unsupported-version packets MUST be rejected
+    assert parse_binary_video_frame(b"short") is None
+    assert parse_binary_video_frame(make_pkt(magic=b"XX")) is None
+    assert parse_binary_video_frame(make_pkt(ver=2)) is None
+    assert parse_binary_video_frame(make_pkt(flags=0x08)) is None  # reserved bit set
+    assert parse_binary_video_frame(make_pkt(flags=0x06)) is None  # fmt_code=3 invalid
+    assert parse_binary_video_frame(make_pkt(w=0)) is None
+    assert parse_binary_video_frame(make_pkt(h=5000)) is None
+    assert parse_binary_video_frame(make_pkt(ts=float("nan"))) is None
+    assert parse_binary_video_frame(make_pkt(ts=-5.0)) is None
+    assert parse_binary_video_frame(make_pkt(declared_len=len(b"\xff\xd8\xff\xe0TESTJPEG") + 10)) is None  # truncated
+    assert parse_binary_video_frame(make_pkt(declared_len=4)) is None  # trailing bytes / length mismatch
+    assert parse_binary_video_frame(make_pkt(jpeg=b"")) is None  # empty payload
+    assert parse_binary_video_frame(make_pkt(flags=1, owner=b"")) is None  # private missing owner
+    assert parse_binary_video_frame(make_pkt(room=b"\xff\xfe")) is None  # invalid utf-8
+    oversized = b"\xff\xd8" + b"\x00" * (VIDEO_FRAME_MAX_PAYLOAD_BYTES + 1)
+    assert parse_binary_video_frame(make_pkt(jpeg=oversized)) is None
+
+    class DualWS:
+        def __init__(self):
+            self.text_msgs: list[str] = []
+            self.bin_msgs: list[bytes] = []
+
+        async def send_text(self, data: str):
+            self.text_msgs.append(data)
+
+        async def send_bytes(self, data: bytes):
+            self.bin_msgs.append(data)
+
+    async def run_bin_route():
+        plane = BrowserControlPlane()
+        ws_shared = DualWS()
+        ws_bob_priv = DualWS()
+        ws_other = DualWS()
+
+        c_shared = BrowserWSClient(websocket=ws_shared, room_code="BINR", username="alice", mode="shared")
+        c_priv = BrowserWSClient(websocket=ws_bob_priv, room_code="BINR", username="bob", mode="private")
+        c_other = BrowserWSClient(websocket=ws_other, room_code="OTHER", username="eve", mode="shared")
+        plane.clients["BINR"] = {c_shared, c_priv}
+        plane.clients["OTHER"] = {c_other}
+        for c in (c_shared, c_priv, c_other):
+            c.start_sender()
+
+        # Invalid binary packet is ignored cleanly and increments counter
+        await plane._route_worker_binary_frame(make_pkt(ver=99))
+        assert plane.invalid_binary_frames == 1
+
+        # Valid shared binary frame forwards verbatim via send_bytes (never converted to Base64)
+        shared_pkt = make_pkt(flags=0, owner=b"", jpeg=b"\xff\xd8\xff\xd9SHARED")
+        await plane._route_worker_binary_frame(shared_pkt)
+        await asyncio.sleep(0.01)
+
+        # Valid private binary frame for bob goes ONLY to bob's private client
+        priv_pkt = make_pkt(flags=1, owner=b"bob", jpeg=b"\xff\xd8\xff\xd9PRIVATE")
+        await plane._route_worker_binary_frame(priv_pkt)
+
+        # Legacy JSON FRAME still forwards via send_text seamlessly
+        legacy = json.dumps({"type": "FRAME", "roomCode": "BINR", "isPrivate": False, "data": "LEGACY_B64"})
+        await plane._route_worker_event(json.loads(legacy), raw_text=legacy)
+
+        await asyncio.sleep(0.05)
+        for c in (c_shared, c_priv, c_other):
+            await c.stop_sender()
+
+        assert ws_shared.bin_msgs == [shared_pkt]
+        assert any(json.loads(t).get("data") == "LEGACY_B64" for t in ws_shared.text_msgs)
+        assert ws_bob_priv.bin_msgs == [priv_pkt]
+        assert ws_other.bin_msgs == [] and ws_other.text_msgs == []
+
+    asyncio.run(run_bin_route())
+
+
+def test_dedicated_video_websocket_auth_dedup_fallback_and_isolation(test_env):
+    import asyncio
+    from app.browser_control import (
+        BrowserControlPlane,
+        BrowserWSClient,
+        VIDEO_FRAME_HDR_STRUCT,
+    )
+
+    client, _ = test_env
+    tok_host = register_and_login(client, "vid4_host", "pass1234", "ROLE_ADMIN")
+    tok_viewer = register_and_login(client, "vid4_viewer", "pass1234", "ROLE_VIEWER")
+    tok_outsider = register_and_login(client, "vid4_outsider", "pass1234", "ROLE_VIEWER")
+
+    room_a = client.post("/api/rooms", json={"name": "Video Room 4"}, headers={"Authorization": f"Bearer {tok_host}"}).json()
+    code_a = room_a["code"]
+    assert client.post(f"/api/rooms/join/{code_a}", headers={"Authorization": f"Bearer {tok_viewer}"}).status_code == 200
+
+    # Outsider rejected on /ws-browser/{code}/video
+    with client.websocket_connect(f"/ws-browser/{code_a}/video") as ws:
+        ws.send_text(json.dumps({"type": "AUTH", "token": tok_outsider, "mode": "shared"}))
+        err = json.loads(ws.receive_text())
+        assert err["type"] == "ERROR"
+
+    # Authorized viewer connects, receives VIDEO_AUTH_OK and can SET_MODE cleanly
+    with client.websocket_connect(f"/ws-browser/{code_a}/video") as ws:
+        ws.send_text(json.dumps({"type": "AUTH", "token": tok_viewer, "mode": "shared"}))
+        auth_ok = json.loads(ws.receive_text())
+        assert auth_ok["type"] == "VIDEO_AUTH_OK"
+        assert auth_ok["mode"] == "shared"
+        ws.send_text(json.dumps({"type": "SET_MODE", "mode": "private"}))
+
+    class DualWS:
+        def __init__(self):
+            self.text_msgs: list[str] = []
+            self.bin_msgs: list[bytes] = []
+
+        async def send_text(self, data: str):
+            self.text_msgs.append(data)
+
+        async def send_bytes(self, data: bytes):
+            self.bin_msgs.append(data)
+
+    def mk_sv1(room: bytes, owner: bytes, flags: int, jpeg: bytes) -> bytes:
+        tab = b"tab-1"
+        hdr = VIDEO_FRAME_HDR_STRUCT.pack(b"SV", 1, flags, 960, 540, 100.0, len(jpeg), len(room), len(owner), len(tab))
+        return hdr + room + owner + tab + jpeg
+
+    async def run_dedup_and_fallback():
+        plane = BrowserControlPlane()
+        ws_alice_ctrl = DualWS()
+        ws_alice_vid = DualWS()
+        ws_bob_ctrl = DualWS()  # legacy/fallback viewer with NO /video WS
+        ws_bob_priv_vid = DualWS()
+
+        c_alice_ctrl = BrowserWSClient(websocket=ws_alice_ctrl, room_code="RP4", username="alice", mode="shared")
+        c_alice_vid = BrowserWSClient(websocket=ws_alice_vid, room_code="RP4", username="alice", mode="shared")
+        c_bob_ctrl = BrowserWSClient(websocket=ws_bob_ctrl, room_code="RP4", username="bob", mode="shared")
+        c_bob_priv = BrowserWSClient(websocket=ws_bob_priv_vid, room_code="RP4", username="bob", mode="private")
+
+        plane.clients["RP4"] = {c_alice_ctrl, c_bob_ctrl}
+        plane.video_clients["RP4"] = {c_alice_vid, c_bob_priv}
+        for c in (c_alice_ctrl, c_alice_vid, c_bob_ctrl, c_bob_priv):
+            c.start_sender()
+
+        # Frame 1: alice gets it ONLY on /video (no duplicate on /ctrl); bob gets fallback on /ctrl
+        pkt1 = mk_sv1(b"RP4", b"", 0, b"\xff\xd8FRAME1")
+        await plane._route_worker_binary_frame(pkt1)
+        await asyncio.sleep(0.03)
+        assert ws_alice_vid.bin_msgs == [pkt1]
+        assert ws_alice_ctrl.bin_msgs == []
+        assert ws_bob_ctrl.bin_msgs == [pkt1]
+        assert ws_bob_priv_vid.bin_msgs == []
+
+        # Frame 2: private frame for bob goes ONLY to bob's private /video socket
+        pkt_priv = mk_sv1(b"RP4", b"bob", 1, b"\xff\xd8PRIVBOB")
+        await plane._route_worker_binary_frame(pkt_priv)
+        await asyncio.sleep(0.03)
+        assert ws_bob_priv_vid.bin_msgs == [pkt_priv]
+        assert ws_alice_vid.bin_msgs == [pkt1]
+        assert ws_bob_ctrl.bin_msgs == [pkt1]
+
+        # Frame 3: simulate alice's /video disconnecting -> fallback resumes seamlessly on /ctrl
+        await c_alice_vid.stop_sender()
+        plane.video_clients["RP4"].discard(c_alice_vid)
+        pkt3 = mk_sv1(b"RP4", b"", 0, b"\xff\xd8FALLBACK3")
+        await plane._route_worker_binary_frame(pkt3)
+        await asyncio.sleep(0.03)
+        assert ws_alice_ctrl.bin_msgs == [pkt3]
+        assert ws_bob_ctrl.bin_msgs == [pkt1, pkt3]
+
+        for c in (c_alice_ctrl, c_bob_ctrl, c_bob_priv):
+            await c.stop_sender()
+
+    asyncio.run(run_dedup_and_fallback())
+
+
+def test_per_client_identity_dual_tab_legacy_kick_and_reconnect(test_env):
+    import asyncio
+    from app.browser_control import (
+        BrowserAudioClient,
+        BrowserControlPlane,
+        BrowserWSClient,
+        VIDEO_FRAME_HDR_STRUCT,
+    )
+
+    client, _ = test_env
+    tok_host = register_and_login(client, "id_host", "pass1234", "ROLE_ADMIN")
+    room = client.post("/api/rooms", json={"name": "Identity Room"}, headers={"Authorization": f"Bearer {tok_host}"}).json()
+    code = room["code"]
+
+    # 1. Control & Video WS echo clientId and evict ghost duplicate sockets with identical clientId
+    with client.websocket_connect(f"/ws-browser/{code}/video") as ws_tab1_a:
+        ws_tab1_a.send_text(json.dumps({"type": "AUTH", "token": tok_host, "mode": "shared", "clientId": "tab-1"}))
+        ok1 = json.loads(ws_tab1_a.receive_text())
+        assert ok1["type"] == "VIDEO_AUTH_OK"
+        assert ok1["clientId"] == "tab-1"
+
+        with client.websocket_connect(f"/ws-browser/{code}/video") as ws_tab2:
+            ws_tab2.send_text(json.dumps({"type": "AUTH", "token": tok_host, "mode": "shared", "clientId": "tab-2"}))
+            ok2 = json.loads(ws_tab2.receive_text())
+            assert ok2["type"] == "VIDEO_AUTH_OK"
+            assert ok2["clientId"] == "tab-2"
+
+            # Reconnecting tab-1 with same clientId works cleanly and does not evict tab-2
+            with client.websocket_connect(f"/ws-browser/{code}/video") as ws_tab1_b:
+                ws_tab1_b.send_text(json.dumps({"type": "AUTH", "token": tok_host, "mode": "shared", "clientId": "tab-1"}))
+                ok1b = json.loads(ws_tab1_b.receive_text())
+                assert ok1b["type"] == "VIDEO_AUTH_OK"
+                assert ok1b["clientId"] == "tab-1"
+                ws_tab2.send_text(json.dumps({"type": "SET_MODE", "mode": "private"}))
+
+    class DualWS:
+        def __init__(self):
+            self.text_msgs: list[str] = []
+            self.bin_msgs: list[bytes] = []
+            self.closed_codes: list[int] = []
+
+        async def send_text(self, data: str):
+            self.text_msgs.append(data)
+
+        async def send_bytes(self, data: bytes):
+            self.bin_msgs.append(data)
+
+        async def close(self, code: int = 1000):
+            self.closed_codes.append(code)
+
+    def mk_sv1(room_b: bytes, owner: bytes, flags: int, jpeg: bytes) -> bytes:
+        tab = b"tab-1"
+        hdr = VIDEO_FRAME_HDR_STRUCT.pack(b"SV", 1, flags, 960, 540, 200.0, len(jpeg), len(room_b), len(owner), len(tab))
+        return hdr + room_b + owner + tab + jpeg
+
+    async def run_matrix():
+        plane = BrowserControlPlane()
+
+        # Same user alice: Tab 1 (updated, clientId="t1"), Tab 2 (updated, clientId="t2"),
+        # Tab 3 (legacy cached client: client_id=None, NO /video WS), Tab 4 (private, clientId="t4-priv")
+        ws_a_t1_ctrl, ws_a_t1_vid = DualWS(), DualWS()
+        ws_a_t2_ctrl, ws_a_t2_vid = DualWS(), DualWS()
+        ws_a_legacy_ctrl = DualWS()
+        ws_a_priv_vid = DualWS()
+
+        # Second user bob: updated shared clientId="bob-1" + /video, legacy shared (client_id=None, no /video)
+        ws_b_upd_ctrl, ws_b_upd_vid = DualWS(), DualWS()
+        ws_b_legacy_ctrl = DualWS()
+
+        a_t1_ctrl = BrowserWSClient(websocket=ws_a_t1_ctrl, room_code="MAT", username="alice", mode="shared", client_id="t1")
+        a_t1_vid = BrowserWSClient(websocket=ws_a_t1_vid, room_code="MAT", username="alice", mode="shared", client_id="t1")
+        a_t2_ctrl = BrowserWSClient(websocket=ws_a_t2_ctrl, room_code="MAT", username="alice", mode="shared", client_id="t2")
+        a_t2_vid = BrowserWSClient(websocket=ws_a_t2_vid, room_code="MAT", username="alice", mode="shared", client_id="t2")
+        a_leg_ctrl = BrowserWSClient(websocket=ws_a_legacy_ctrl, room_code="MAT", username="alice", mode="shared", client_id=None)
+        a_priv_vid = BrowserWSClient(websocket=ws_a_priv_vid, room_code="MAT", username="alice", mode="private", client_id="t4-priv")
+
+        b_upd_ctrl = BrowserWSClient(websocket=ws_b_upd_ctrl, room_code="MAT", username="bob", mode="shared", client_id="bob-1")
+        b_upd_vid = BrowserWSClient(websocket=ws_b_upd_vid, room_code="MAT", username="bob", mode="shared", client_id="bob-1")
+        b_leg_ctrl = BrowserWSClient(websocket=ws_b_legacy_ctrl, room_code="MAT", username="bob", mode="shared", client_id=None)
+
+        plane.clients["MAT"] = {a_t1_ctrl, a_t2_ctrl, a_leg_ctrl, b_upd_ctrl, b_leg_ctrl}
+        plane.video_clients["MAT"] = {a_t1_vid, a_t2_vid, a_priv_vid, b_upd_vid}
+        all_clients = list(plane.clients["MAT"] | plane.video_clients["MAT"])
+        for c in all_clients:
+            c.start_sender()
+
+        # Frame 1 (SV v1 shared):
+        # - Updated tabs get it ONLY on /video
+        # - Same-user legacy tabs (alice & bob without clientId) STILL receive fallback binary frame!
+        # - Private tab receives nothing
+        f1 = mk_sv1(b"MAT", b"", 0, b"\xff\xd8F1")
+        await plane._route_worker_binary_frame(f1)
+        await asyncio.sleep(0.03)
+        assert ws_a_t1_vid.bin_msgs == [f1] and ws_a_t1_ctrl.bin_msgs == []
+        assert ws_a_t2_vid.bin_msgs == [f1] and ws_a_t2_ctrl.bin_msgs == []
+        assert ws_a_legacy_ctrl.bin_msgs == [f1]
+        assert ws_b_upd_vid.bin_msgs == [f1] and ws_b_upd_ctrl.bin_msgs == []
+        assert ws_b_legacy_ctrl.bin_msgs == [f1]
+        assert ws_a_priv_vid.bin_msgs == []
+
+        # Frame 2 (Legacy JSON shared): updated tabs must NOT suppress legacy JSON fallback for legacy tabs
+        legacy_json = json.dumps({"type": "FRAME", "roomCode": "MAT", "isPrivate": False, "data": "LEG_JSON_1"})
+        await plane._route_worker_event(json.loads(legacy_json), raw_text=legacy_json)
+        await asyncio.sleep(0.03)
+        assert len(ws_a_t1_vid.text_msgs) == 1 and ws_a_t1_ctrl.text_msgs == []
+        assert len(ws_a_t2_vid.text_msgs) == 1 and ws_a_t2_ctrl.text_msgs == []
+        assert len(ws_a_legacy_ctrl.text_msgs) == 1
+        assert len(ws_b_legacy_ctrl.text_msgs) == 1
+
+        # Frame 3 (Private SV v1 for alice): goes ONLY to alice's private tab
+        f_priv = mk_sv1(b"MAT", b"alice", 1, b"\xff\xd8PRIV_A")
+        await plane._route_worker_binary_frame(f_priv)
+        await asyncio.sleep(0.03)
+        assert ws_a_priv_vid.bin_msgs == [f_priv]
+        assert ws_a_t1_vid.bin_msgs == [f1]
+        assert ws_a_legacy_ctrl.bin_msgs == [f1]
+        assert ws_b_upd_vid.bin_msgs == [f1]
+
+        # Disconnect ONLY alice's tab-1 /video WS -> tab-1 /ctrl resumes fallback; tab-2 stays on /video unaffected
+        await a_t1_vid.stop_sender()
+        plane.video_clients["MAT"].discard(a_t1_vid)
+        f4 = mk_sv1(b"MAT", b"", 0, b"\xff\xd8F4")
+        await plane._route_worker_binary_frame(f4)
+        await asyncio.sleep(0.03)
+        assert ws_a_t1_ctrl.bin_msgs == [f4]
+        assert ws_a_t2_vid.bin_msgs == [f1, f4] and ws_a_t2_ctrl.bin_msgs == []
+        assert ws_a_legacy_ctrl.bin_msgs == [f1, f4]
+
+        # Reconnect duplicate eviction helper prevents duplicate frame delivery for same (username, client_id)
+        ws_a_t2_vid_dup = DualWS()
+        a_t2_vid_dup = BrowserWSClient(
+            websocket=ws_a_t2_vid_dup, room_code="MAT", username="alice", mode="shared", client_id="t2"
+        )
+        from app.browser_control import _evict_same_client_sockets
+        plane.video_clients["MAT"].add(a_t2_vid_dup)
+        await _evict_same_client_sockets(plane.video_clients["MAT"], a_t2_vid_dup)
+        a_t2_vid_dup.start_sender()
+        assert a_t2_vid not in plane.video_clients["MAT"]
+        assert ws_a_t2_vid.closed_codes == [1000]
+
+        f5 = mk_sv1(b"MAT", b"", 0, b"\xff\xd8F5")
+        await plane._route_worker_binary_frame(f5)
+        await asyncio.sleep(0.03)
+        assert ws_a_t2_vid_dup.bin_msgs == [f5]
+        assert ws_a_t2_vid.bin_msgs == [f1, f4]  # old socket received no duplicate
+
+        # Kicking bob closes ALL of bob's sockets (control + video + audio) and leaves alice untouched
+        ws_b_aud = DualWS()
+        b_aud = BrowserAudioClient(websocket=ws_b_aud, room_code="MAT", username="bob", mode="shared")
+        plane.audio_clients["MAT"] = {b_aud}
+        b_aud.start_sender()
+        plane.call_worker = lambda *a, **kw: asyncio.sleep(0)  # no-op async stub
+        await plane.handle_user_kicked("MAT", "bob")
+        assert ws_b_upd_ctrl.closed_codes == [1008]
+        assert ws_b_legacy_ctrl.closed_codes == [1008]
+        assert ws_b_upd_vid.closed_codes == [1008]
+        assert ws_b_aud.closed_codes == [1008]
+        assert a_t2_vid_dup in plane.video_clients["MAT"]
+
+        # close_room tears down remaining clients, video_clients, audio_clients cleanly
+        await plane.close_room("MAT")
+        assert ws_a_t2_vid_dup.closed_codes == [1000]
+        assert "MAT" not in plane.clients and "MAT" not in plane.video_clients and "MAT" not in plane.audio_clients
+
+    asyncio.run(run_matrix())
