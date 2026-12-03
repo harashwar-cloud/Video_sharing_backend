@@ -1633,15 +1633,28 @@ async def websocket_endpoint(websocket: WebSocket):
                             msg_data = json.loads(body)
                         except Exception:
                             msg_data = {}
-                            
+
+                        lat = float(msg_data.get("latitude", 0.0) or 0.0)
+                        lng = float(msg_data.get("longitude", 0.0) or 0.0)
+                        now_mono = time.monotonic()
+                        prev_loc = locations_db.get(conn.username)
+                        changed = (
+                            prev_loc is None
+                            or abs(lat - float(prev_loc.get("latitude", 0.0))) > 1e-4
+                            or abs(lng - float(prev_loc.get("longitude", 0.0))) > 1e-4
+                            or (now_mono - float(prev_loc.get("_monoTs", 0.0))) >= 45.0
+                        )
                         loc = {
                             "username": conn.username,
-                            "latitude": msg_data.get("latitude", 0.0),
-                            "longitude": msg_data.get("longitude", 0.0),
-                            "lastUpdated": datetime.now().isoformat()
+                            "latitude": lat,
+                            "longitude": lng,
+                            "lastUpdated": datetime.now().isoformat(),
+                            "_monoTs": now_mono,
                         }
                         locations_db[conn.username] = loc
-                        await room_manager.broadcast(f"/topic/room/{room_code}/location", json.dumps(loc))
+                        if changed:
+                            broadcast_loc = {k: v for k, v in loc.items() if k != "_monoTs"}
+                            await room_manager.broadcast(f"/topic/room/{room_code}/location", json.dumps(broadcast_loc))
                         
                 elif action == "typing":
                     if conn.username:

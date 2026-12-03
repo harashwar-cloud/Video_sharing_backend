@@ -1091,3 +1091,80 @@ def test_legacy_non_binary_control_client_receives_json_frame_from_sv1(test_env)
         assert ws_mod.text_msgs == []
 
     asyncio.run(run_compat())
+
+
+def test_stage_b_delta_routing_isolation_and_location_dedup(test_env):
+    import asyncio
+    from app.browser_control import BrowserControlPlane, BrowserWSClient
+
+    client, mod = test_env
+    tok_a = register_and_login(client, "stgb_alice", "pass1234", "ROLE_ADMIN")
+    tok_b = register_and_login(client, "stgb_bob", "pass1234", "ROLE_VIEWER")
+    room = client.post("/api/rooms", json={"name": "StageB Room"}, headers={"Authorization": f"Bearer {tok_a}"}).json()
+    code = room["code"]
+    assert client.post(f"/api/rooms/join/{code}", headers={"Authorization": f"Bearer {tok_b}"}).status_code == 200
+
+    # 1. Worker delta events (STATS_UPDATE, TAB_UPDATE, HISTORY_ENTRY) respect shared/private isolation
+    class TextWS:
+        def __init__(self):
+            self.msgs: list[dict] = []
+
+        async def send_text(self, data: str):
+            self.msgs.append(json.loads(data))
+
+    async def run_delta_routing():
+        plane = BrowserControlPlane()
+        ws_shared = TextWS()
+        ws_priv = TextWS()
+        c_sh = BrowserWSClient(websocket=ws_shared, room_code="SB1", username="alice", mode="shared")
+        c_pr = BrowserWSClient(websocket=ws_priv, room_code="SB1", username="bob", mode="private")
+        plane.clients["SB1"] = {c_sh, c_pr}
+        c_sh.start_sender()
+        c_pr.start_sender()
+
+        await plane._route_worker_event({"type": "STATS_UPDATE", "roomCode": "SB1", "isPrivate": False, "stats": {"adsBlocked": 2}})
+        await plane._route_worker_event({"type": "TAB_UPDATE", "roomCode": "SB1", "isPrivate": True, "ownerUsername": "bob", "tabs": []})
+        await asyncio.sleep(0.03)
+        await c_sh.stop_sender()
+        await c_pr.stop_sender()
+
+        assert [m["type"] for m in ws_shared.msgs] == ["STATS_UPDATE"]
+        assert [m["type"] for m in ws_priv.msgs] == ["TAB_UPDATE"]
+
+    asyncio.run(run_delta_routing())
+
+    # 2. STOMP location deduplicates identical coordinates within 45s while delivering coordinate changes
+    mod.locations_db.clear()
+    with client.websocket_connect("/ws-sync/websocket") as ws_a, client.websocket_connect("/ws-sync/websocket") as ws_b:
+        ws_a.send_text(stomp_frame("CONNECT", {"accept-version": "1.1", "Authorization": f"Bearer {tok_a}"}))
+        assert ws_a.receive_text().startswith("CONNECTED")
+        ws_b.send_text(stomp_frame("CONNECT", {"accept-version": "1.1", "Authorization": f"Bearer {tok_b}"}))
+        assert ws_b.receive_text().startswith("CONNECTED")
+
+        ws_b.send_text(stomp_frame("SUBSCRIBE", {"id": "loc-1", "destination": f"/topic/room/{code}/location"}))
+        ws_a.send_text(
+            stomp_frame(
+                "SEND",
+                {"destination": f"/app/room/{code}/location"},
+                json.dumps({"latitude": 12.9716, "longitude": 77.5946}),
+            )
+        )
+        first = ws_b.receive_text()
+        assert "12.9716" in first
+        # Second identical send within 45s should NOT broadcast a duplicate frame; moving >1e-4 DOES broadcast
+        ws_a.send_text(
+            stomp_frame(
+                "SEND",
+                {"destination": f"/app/room/{code}/location"},
+                json.dumps({"latitude": 12.9716, "longitude": 77.5946}),
+            )
+        )
+        ws_a.send_text(
+            stomp_frame(
+                "SEND",
+                {"destination": f"/app/room/{code}/location"},
+                json.dumps({"latitude": 13.0827, "longitude": 80.2707}),
+            )
+        )
+        second = ws_b.receive_text()
+        assert "13.0827" in second

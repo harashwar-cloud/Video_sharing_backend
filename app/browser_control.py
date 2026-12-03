@@ -1,10 +1,12 @@
 import asyncio
 import base64
+from collections import deque
 import json
 import logging
 import math
 import os
 import struct
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Union
@@ -340,6 +342,8 @@ class BrowserControlPlane:
         self._worker_video_ws = None
         self._pending_ws_actions: dict[str, asyncio.Future] = {}
         self.invalid_binary_frames: int = 0
+        self.video_frames_forwarded: int = 0
+        self.video_bytes_forwarded: int = 0
 
     def _build_http_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -658,6 +662,8 @@ class BrowserControlPlane:
             self.invalid_binary_frames += 1
             return
         room_code, is_private, owner_username, frame_bytes = parsed
+        self.video_frames_forwarded += 1
+        self.video_bytes_forwarded += len(raw_packet)
 
         delivered_client_keys: set[tuple[str, str, str]] = set()
         delivered_legacy_keys: set[tuple[str, str]] = set()
@@ -926,41 +932,79 @@ class BrowserControlPlane:
         username: str,
         actor: str,
         payload: dict[str, Any],
+        wait_for_ack: Optional[bool] = None,
+        queue_wait_ms: Optional[float] = None,
+        client_sent_at_ms: Optional[float] = None,
     ) -> dict[str, Any]:
         action_id = uuid.uuid4().hex
+        act_name = str(payload.get("action") or "")
+        expect_ack = True if wait_for_ack is None else bool(wait_for_ack)
         ws = self._worker_events_ws
         if ws is not None:
             loop = asyncio.get_running_loop()
-            fut: asyncio.Future = loop.create_future()
-            self._pending_ws_actions[action_id] = fut
-            try:
-                await ws.send(json.dumps({
-                    "type": "ACTION",
-                    "actionId": action_id,
-                    "roomCode": room_code,
-                    "hostUsername": host_username,
-                    "isPrivate": is_private,
-                    "username": username,
-                    "actor": actor,
-                    "payload": payload,
-                }))
-                ack = await asyncio.wait_for(fut, timeout=25.0)
-                if ack.get("ok"):
-                    return ack
-                raise HTTPException(
-                    status_code=int(ack.get("status") or 400),
-                    detail=ack.get("error") or "Browser action failed",
-                )
-            except HTTPException:
-                raise
-            except (ConnectionError, asyncio.TimeoutError, websockets.WebSocketException):
-                pass
-            except Exception:
-                pass
-            finally:
-                self._pending_ws_actions.pop(action_id, None)
+            t_send = time.perf_counter()
+            ws_envelope: dict[str, Any] = {
+                "type": "ACTION",
+                "actionId": action_id,
+                "roomCode": room_code,
+                "hostUsername": host_username,
+                "isPrivate": is_private,
+                "username": username,
+                "actor": actor,
+                "payload": payload,
+            }
+            if not expect_ack:
+                ws_envelope["noAck"] = True
+                try:
+                    await ws.send(json.dumps(ws_envelope))
+                    send_ms = (time.perf_counter() - t_send) * 1000.0
+                    self._log_action_perf(
+                        room_code=room_code,
+                        action=act_name,
+                        transport="ws_no_ack",
+                        queue_wait_ms=queue_wait_ms,
+                        ack_rtt_ms=send_ms,
+                        worker_exec_ms=None,
+                        client_sent_at_ms=client_sent_at_ms,
+                    )
+                    return {"ok": True, "actionId": action_id, "noAck": True}
+                except (ConnectionError, websockets.WebSocketException):
+                    pass
+                except Exception:
+                    pass
+            else:
+                fut: asyncio.Future = loop.create_future()
+                self._pending_ws_actions[action_id] = fut
+                try:
+                    await ws.send(json.dumps(ws_envelope))
+                    ack = await asyncio.wait_for(fut, timeout=25.0)
+                    ack_rtt_ms = (time.perf_counter() - t_send) * 1000.0
+                    self._log_action_perf(
+                        room_code=room_code,
+                        action=act_name,
+                        transport="ws_ack",
+                        queue_wait_ms=queue_wait_ms,
+                        ack_rtt_ms=ack_rtt_ms,
+                        worker_exec_ms=ack.get("execMs"),
+                        client_sent_at_ms=client_sent_at_ms,
+                    )
+                    if ack.get("ok"):
+                        return ack
+                    raise HTTPException(
+                        status_code=int(ack.get("status") or 400),
+                        detail=ack.get("error") or "Browser action failed",
+                    )
+                except HTTPException:
+                    raise
+                except (ConnectionError, asyncio.TimeoutError, websockets.WebSocketException):
+                    pass
+                except Exception:
+                    pass
+                finally:
+                    self._pending_ws_actions.pop(action_id, None)
 
-        return await self.call_worker(
+        t_http = time.perf_counter()
+        res = await self.call_worker(
             "POST",
             "/internal/sessions/action",
             json_body={
@@ -973,6 +1017,42 @@ class BrowserControlPlane:
                 "actionId": action_id,
                 "includeState": False,
             },
+        )
+        self._log_action_perf(
+            room_code=room_code,
+            action=act_name,
+            transport="http_fallback",
+            queue_wait_ms=queue_wait_ms,
+            ack_rtt_ms=(time.perf_counter() - t_http) * 1000.0,
+            worker_exec_ms=None,
+            client_sent_at_ms=client_sent_at_ms,
+        )
+        return res
+
+    @staticmethod
+    def _log_action_perf(
+        *,
+        room_code: str,
+        action: str,
+        transport: str,
+        queue_wait_ms: Optional[float],
+        ack_rtt_ms: Optional[float],
+        worker_exec_ms: Any,
+        client_sent_at_ms: Optional[float],
+    ) -> None:
+        q_ms = round(queue_wait_ms, 2) if queue_wait_ms is not None else None
+        rtt_ms = round(ack_rtt_ms, 2) if ack_rtt_ms is not None else None
+        is_slow = (rtt_ms is not None and rtt_ms >= 100.0) or (q_ms is not None and q_ms >= 25.0)
+        log_fn = logger.info if is_slow else logger.debug
+        log_fn(
+            "[PerfAction] room=%s action=%s transport=%s clientSentAtMs=%s queueWaitMs=%s ackRttMs=%s workerExecMs=%s",
+            room_code,
+            action,
+            transport,
+            client_sent_at_ms,
+            q_ms,
+            rtt_ms,
+            worker_exec_ms,
         )
 
 
@@ -1333,26 +1413,50 @@ def build_browser_router(
                 }))
 
             MAX_ACTION_QUEUE_SIZE = 100
-            action_queue: list[tuple[bool, dict]] = []
+            _NON_BLOCKING_NAV_ACTIONS = {"navigate", "reload", "back", "forward"}
+            # Tuple: (is_private, payload, enqueued_perf_s, client_sent_at_ms)
+            action_queue: deque[tuple[bool, dict, float, Optional[float]]] = deque()
             action_event = asyncio.Event()
+            bg_dispatch_tasks: set[asyncio.Task] = set()
+
+            async def _dispatch_one(
+                req_private: bool,
+                req_payload: dict,
+                queue_wait_ms: float,
+                client_sent_at_ms: Optional[float],
+            ) -> None:
+                act_name = req_payload.get("action")
+                try:
+                    await control_plane.dispatch_action(
+                        room_code=code,
+                        host_username=host_username,
+                        is_private=req_private,
+                        username=username if req_private else "",
+                        actor=username,
+                        payload=req_payload,
+                        wait_for_ack=(act_name != "mouse_move"),
+                        queue_wait_ms=queue_wait_ms,
+                        client_sent_at_ms=client_sent_at_ms,
+                    )
+                except HTTPException as exc:
+                    client_entry.enqueue_control(json.dumps({"type": "ERROR", "message": exc.detail}))
 
             async def _action_worker() -> None:
                 while True:
                     await action_event.wait()
                     action_event.clear()
                     while action_queue:
-                        req_private, req_payload = action_queue.pop(0)
-                        try:
-                            await control_plane.dispatch_action(
-                                room_code=code,
-                                host_username=host_username,
-                                is_private=req_private,
-                                username=username if req_private else "",
-                                actor=username,
-                                payload=req_payload,
+                        req_private, req_payload, enqueued_at, client_sent_at_ms = action_queue.popleft()
+                        queue_wait_ms = (time.perf_counter() - enqueued_at) * 1000.0
+                        act_name = req_payload.get("action")
+                        if act_name in _NON_BLOCKING_NAV_ACTIONS:
+                            t = asyncio.create_task(
+                                _dispatch_one(req_private, req_payload, queue_wait_ms, client_sent_at_ms)
                             )
-                        except HTTPException as exc:
-                            client_entry.enqueue_control(json.dumps({"type": "ERROR", "message": exc.detail}))
+                            bg_dispatch_tasks.add(t)
+                            t.add_done_callback(bg_dispatch_tasks.discard)
+                            continue
+                        await _dispatch_one(req_private, req_payload, queue_wait_ms, client_sent_at_ms)
 
             action_worker_task = asyncio.create_task(_action_worker())
 
@@ -1396,32 +1500,46 @@ def build_browser_router(
 
                     action_payload = dict(msg.get("payload") or {})
                     act_name = action_payload.get("action")
+                    raw_sent_at = msg.get("clientSentAtMs")
+                    client_sent_at_ms = float(raw_sent_at) if isinstance(raw_sent_at, (int, float)) else None
+                    now_perf = time.perf_counter()
+
                     if action_queue and action_queue[-1][0] == is_private:
-                        prev_payload = action_queue[-1][1]
+                        prev_priv, prev_payload, _prev_enq, _prev_cs = action_queue[-1]
                         prev_name = prev_payload.get("action")
                         if act_name == "mouse_move" and prev_name == "mouse_move":
                             prev_payload["x"] = action_payload.get("x", 0)
                             prev_payload["y"] = action_payload.get("y", 0)
+                            action_queue[-1] = (prev_priv, prev_payload, now_perf, client_sent_at_ms)
                             action_event.set()
                             continue
                         if act_name == "wheel" and prev_name == "wheel":
                             prev_payload["deltaX"] = float(prev_payload.get("deltaX", 0)) + float(action_payload.get("deltaX", 0))
                             prev_payload["deltaY"] = float(prev_payload.get("deltaY", 0)) + float(action_payload.get("deltaY", 0))
+                            action_queue[-1] = (prev_priv, prev_payload, now_perf, client_sent_at_ms)
                             action_event.set()
                             continue
                         if act_name == "type_text" and prev_name == "type_text":
                             prev_payload["text"] = str(prev_payload.get("text", "")) + str(action_payload.get("text", ""))
+                            action_queue[-1] = (prev_priv, prev_payload, now_perf, client_sent_at_ms)
                             action_event.set()
                             continue
 
                     if len(action_queue) >= MAX_ACTION_QUEUE_SIZE:
                         drop_idx = next(
-                            (i for i, (_, p) in enumerate(action_queue) if p.get("action") in ("mouse_move", "wheel")),
+                            (i for i, item in enumerate(action_queue) if item[1].get("action") == "mouse_move"),
                             None,
                         )
+                        if drop_idx is None:
+                            drop_idx = next(
+                                (i for i, item in enumerate(action_queue) if item[1].get("action") == "wheel"),
+                                None,
+                            )
                         if drop_idx is not None:
-                            action_queue.pop(drop_idx)
-                    action_queue.append((is_private, action_payload))
+                            del action_queue[drop_idx]
+                        elif action_queue:
+                            action_queue.popleft()
+                    action_queue.append((is_private, action_payload, now_perf, client_sent_at_ms))
                     action_event.set()
                     continue
 
@@ -1447,6 +1565,10 @@ def build_browser_router(
         finally:
             if "action_worker_task" in locals() and action_worker_task:
                 action_worker_task.cancel()
+            if "bg_dispatch_tasks" in locals():
+                for t in list(bg_dispatch_tasks):
+                    t.cancel()
+                bg_dispatch_tasks.clear()
             if "action_queue" in locals():
                 action_queue.clear()
             if client_entry:
