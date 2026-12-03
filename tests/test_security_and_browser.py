@@ -1168,3 +1168,72 @@ def test_stage_b_delta_routing_isolation_and_location_dedup(test_env):
         )
         second = ws_b.receive_text()
         assert "13.0827" in second
+
+
+def test_client_telemetry_aggregates_adapt_hint_without_buffering():
+    import asyncio
+    import json
+    import time
+    from app.browser_control import BrowserControlPlane, BrowserWSClient
+
+    class FakeWorkerEventsWS:
+        def __init__(self):
+            self.sent: list[dict] = []
+
+        async def send(self, payload: str):
+            self.sent.append(json.loads(payload))
+
+    class DummyWS:
+        async def send_text(self, _):
+            pass
+
+        async def send_bytes(self, _):
+            pass
+
+    async def run_adapt_test():
+        plane = BrowserControlPlane()
+        worker_ws = FakeWorkerEventsWS()
+        plane._worker_events_ws = worker_ws
+
+        c_admin = BrowserWSClient(websocket=DummyWS(), room_code="AD1", username="admin", mode="shared")
+        c_admin.telemetry_max_w = 1280
+        c_admin.telemetry_decode_ms = 6.0
+        c_admin.telemetry_dropped = 0
+        c_admin.telemetry_at = time.monotonic()
+
+        c_mobile = BrowserWSClient(websocket=DummyWS(), room_code="AD1", username="mob", mode="shared")
+        c_mobile.telemetry_max_w = 854
+        c_mobile.telemetry_decode_ms = 24.5
+        c_mobile.telemetry_dropped = 4
+        c_mobile.telemetry_at = time.monotonic()
+
+        # Private/hidden viewer telemetry must NOT constrain shared room viewers
+        c_priv = BrowserWSClient(websocket=DummyWS(), room_code="AD1", username="priv", mode="private")
+        c_priv.telemetry_max_w = 640
+        c_priv.telemetry_at = time.monotonic()
+
+        v_mob = BrowserWSClient(websocket=DummyWS(), room_code="AD1", username="mob", mode="shared")
+        v_mob.dropped_frames = 5
+
+        plane.clients["AD1"] = {c_admin, c_mobile, c_priv}
+        plane.video_clients["AD1"] = {v_mob}
+
+        await plane._maybe_send_adapt_hint(room_code="AD1", is_private=False, owner_username="")
+        assert len(worker_ws.sent) == 1
+        hint1 = worker_ws.sent[0]
+        assert hint1["type"] == "ADAPT_HINT"
+        assert hint1["maxWidth"] == 854
+        assert hint1["decodeAvgMs"] == 24.5
+        assert hint1["droppedRate"] == 4
+
+        # Rate-limited duplicate (<1.8s) without force should not emit
+        await plane._maybe_send_adapt_hint(room_code="AD1", is_private=False, owner_username="")
+        assert len(worker_ws.sent) == 1
+
+        # Mobile viewer disconnects -> force=True immediately restores 1280 ceiling
+        plane.clients["AD1"].discard(c_mobile)
+        await plane._maybe_send_adapt_hint(room_code="AD1", is_private=False, owner_username="", force=True)
+        assert len(worker_ws.sent) == 2
+        assert worker_ws.sent[1]["maxWidth"] == 1280
+
+    asyncio.run(run_adapt_test())

@@ -203,6 +203,11 @@ class BrowserWSClient:
     sender_task: Optional[asyncio.Task] = None
     dropped_frames: int = 0
     alive: bool = True
+    telemetry_max_w: int = 1280
+    telemetry_decode_ms: float = 0.0
+    telemetry_dropped: int = 0
+    telemetry_hidden: bool = False
+    telemetry_at: float = 0.0
 
     def start_sender(self) -> None:
         self.alive = True
@@ -344,6 +349,67 @@ class BrowserControlPlane:
         self.invalid_binary_frames: int = 0
         self.video_frames_forwarded: int = 0
         self.video_bytes_forwarded: int = 0
+        self._last_adapt_sent_at: dict[tuple[str, bool, str], float] = {}
+        self._last_be_video_drops: dict[tuple[str, bool, str], int] = {}
+
+    async def _maybe_send_adapt_hint(
+        self,
+        room_code: str,
+        is_private: bool,
+        owner_username: str = "",
+        force: bool = False,
+    ) -> None:
+        ws = self._worker_events_ws
+        if ws is None:
+            return
+        now = time.monotonic()
+        key = (room_code, is_private, owner_username if is_private else "")
+        if not force and (now - self._last_adapt_sent_at.get(key, 0.0)) < 1.8:
+            return
+        self._last_adapt_sent_at[key] = now
+
+        room_clients = self.clients.get(room_code) or set()
+        active_max_w = 1280
+        max_decode_ms = 0.0
+        max_client_drops = 0
+        for c in list(room_clients):
+            if is_private:
+                if c.username != owner_username or c.mode != "private":
+                    continue
+            elif c.mode != "shared":
+                continue
+            if c.telemetry_at > 0.0 and (now - c.telemetry_at) <= 8.0 and not c.telemetry_hidden:
+                if c.telemetry_max_w < active_max_w:
+                    active_max_w = c.telemetry_max_w
+                if c.telemetry_decode_ms > max_decode_ms:
+                    max_decode_ms = c.telemetry_decode_ms
+                if c.telemetry_dropped > max_client_drops:
+                    max_client_drops = c.telemetry_dropped
+
+        total_be_drops = 0
+        for vc in list(self.video_clients.get(room_code) or set()):
+            if is_private:
+                if vc.username == owner_username and vc.mode == "private":
+                    total_be_drops += vc.dropped_frames
+            elif vc.mode == "shared":
+                total_be_drops += vc.dropped_frames
+        prev_be = self._last_be_video_drops.get(key, total_be_drops)
+        self._last_be_video_drops[key] = total_be_drops
+        be_delta = max(0, total_be_drops - prev_be)
+
+        try:
+            await ws.send(json.dumps({
+                "type": "ADAPT_HINT",
+                "roomCode": room_code,
+                "isPrivate": is_private,
+                "ownerUsername": owner_username if is_private else "",
+                "maxWidth": active_max_w,
+                "decodeAvgMs": round(max_decode_ms, 2),
+                "droppedRate": max_client_drops,
+                "beDroppedDelta": be_delta,
+            }))
+        except Exception:
+            pass
 
     def _build_http_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -1487,6 +1553,32 @@ def build_browser_router(
                         client_entry.enqueue_control(json.dumps({"type": "ERROR", "message": exc.detail}))
                     continue
 
+                if msg_type == "CLIENT_TELEMETRY":
+                    is_private = client_entry.mode == "private"
+                    try:
+                        raw_w = int(msg.get("maxWidth", 1280))
+                    except Exception:
+                        raw_w = 1280
+                    try:
+                        raw_dec = float(msg.get("decodeAvgMs", 0.0))
+                    except Exception:
+                        raw_dec = 0.0
+                    try:
+                        raw_drp = int(msg.get("dropped", 0))
+                    except Exception:
+                        raw_drp = 0
+                    client_entry.telemetry_max_w = max(320, min(1280, raw_w))
+                    client_entry.telemetry_decode_ms = max(0.0, min(1000.0, raw_dec))
+                    client_entry.telemetry_dropped = max(0, min(1000, raw_drp))
+                    client_entry.telemetry_hidden = bool(msg.get("hidden", False))
+                    client_entry.telemetry_at = time.monotonic()
+                    await control_plane._maybe_send_adapt_hint(
+                        room_code=code,
+                        is_private=is_private,
+                        owner_username=username if is_private else "",
+                    )
+                    continue
+
                 if msg_type == "ACTION":
                     is_private = client_entry.mode == "private"
                     await asyncio.to_thread(_check_membership_sync, code, username)
@@ -1582,6 +1674,12 @@ def build_browser_router(
                 still_connected = any(
                     c.username == client_entry.username
                     for c in (control_plane.clients.get(code) or set())
+                )
+                await control_plane._maybe_send_adapt_hint(
+                    room_code=code,
+                    is_private=(client_entry.mode == "private"),
+                    owner_username=client_entry.username if client_entry.mode == "private" else "",
+                    force=True,
                 )
                 if not still_connected:
                     await control_plane.handle_user_disconnected(code, client_entry.username)
