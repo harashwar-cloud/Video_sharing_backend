@@ -1,0 +1,40 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments & caches
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Databases & logs
+*.db
+*.sqlite
+*.sqlite*
+*.log
+
+# Environment variables (never commit real .env files; allow safe templates only)
+.env
+.env.*
+!.env.example
+!.env.template
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.template
+
+# Media uploads and drive cache files
+uploads/
+cache/
+app/uploads/
+app/cache/
+
+# Editors & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

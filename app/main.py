@@ -1,0 +1,4962 @@
+import os
+import re
+import time
+import uuid
+import hmac
+import secrets
+import hashlib
+import base64
+import json
+import math
+import threading
+import anyio
+from contextlib import asynccontextmanager
+from datetime import datetime
+from typing import Dict, Set, List, Optional
+import requests as http_requests
+from dotenv import load_dotenv
+from fastapi import FastAPI, Request, Depends, UploadFile, File, Form, Header, HTTPException, WebSocket, WebSocketDisconnect, Query, Body, Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+load_dotenv()
+
+from types import SimpleNamespace
+from bson import ObjectId
+from pymongo import MongoClient
+from sqlalchemy.orm import make_transient_to_detached
+from sqlalchemy.orm.attributes import set_committed_value
+from .browser_control import BrowserControlPlane, build_browser_router
+from .database import (
+    engine,
+    SessionLocal,
+    Base,
+    MONGO_CODEC_OPTIONS,
+    connect_to_mongo,
+    close_mongo_connection,
+    check_mongo_health,
+    ensure_mongo_connected,
+    get_mongo_database,
+    get_mongo_settings,
+    is_mongo_connected,
+)
+from .repositories import (
+    AdminAuthorizationRepository,
+    DuplicateResourceError,
+    EmailVerificationRepository,
+    GoogleDriveConnectionRepository,
+    GoogleDriveFileCacheRepository,
+    InvalidIdentifierError,
+    PERMISSION_FULL_ACCESS,
+    PERMISSION_STANDARD,
+    PermissionAuditRepository,
+    PlaybackSessionRepository,
+    ROOM_FULL_ACCESS_CAPABILITIES,
+    RoomMembershipRepository,
+    RoomRepository,
+    UserRepository,
+    VerificationRateLimitError,
+    VideoRepository,
+    format_iso_utc,
+    normalize_email,
+    utc_now,
+)
+from .services.email_service import (
+    EmailConfigurationError,
+    EmailDeliveryError,
+    send_verification_pin_email,
+)
+from .services.google_auth_service import (
+    GoogleAuthConfigurationError,
+    GoogleTokenInvalidError,
+    verify_google_id_token,
+)
+from .services.google_drive_service import (
+    DriveAccessDeniedError,
+    DriveAuthorizationError,
+    DriveConfigurationError,
+    DriveNotFoundError,
+    DriveRateLimitError,
+    DriveUpstreamError,
+    DriveValidationError,
+    build_google_drive_oauth_url,
+    consume_google_drive_oauth_state,
+    exchange_drive_oauth_code,
+    fetch_drive_small_text,
+    get_drive_oauth_config,
+    get_valid_user_drive_access_token,
+    list_drive_folder_videos,
+    parse_and_validate_http_range,
+    parse_drive_folder_input,
+    parse_hls_master_variants,
+    probe_drive_file_playback,
+    revoke_google_drive_connection,
+    sign_playback_cookie_token,
+    sign_playback_stream_grant,
+    stream_drive_file_range,
+    validate_drive_file_id,
+    verify_and_encrypt_gis_drive_token,
+    verify_playback_cookie_token,
+    verify_playback_stream_grant,
+)
+
+browser_control_plane = BrowserControlPlane()
+
+
+@asynccontextmanager
+async def lifespan(fastapi_app: FastAPI):
+    await browser_control_plane.start_worker_bridge()
+    mongo_ok = await connect_to_mongo()
+    mongo_db = get_mongo_database() if mongo_ok else None
+    fastapi_app.state.mongo_db = mongo_db
+    if mongo_db is not None:
+        try:
+            existing_user = await mongo_db["users"].find_one({}, {"_id": 1})
+            if existing_user is None:
+                logger.info(
+                    "MongoDB 'users' collection is empty. No default admin credentials were auto-seeded; "
+                    "initialize the first admin account using the controlled CLI tool: python -m app.init_admin"
+                )
+        except Exception as exc:
+            logger.warning("Unable to inspect MongoDB 'users' collection during startup: %s", exc)
+    try:
+        yield
+    finally:
+        fastapi_app.state.mongo_db = None
+        _close_sync_mongo_client()
+        await close_mongo_connection()
+        await browser_control_plane.stop_worker_bridge()
+
+
+app = FastAPI(
+    title="Movbee API",
+    description="Movbee — Watch. Share. Connect. Social video-sharing and synchronized watch-together platform.",
+    lifespan=lifespan,
+)
+
+FRONTEND_URL = os.getenv("FRONTEND_URL", os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174"))
+ALLOWED_ORIGINS = [url.strip() for url in FRONTEND_URL.split(",") if url.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:[0-9]+)?$",
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["Content-Range", "Content-Length", "Accept-Ranges"],
+)
+
+@app.middleware("http")
+async def ensure_mongo_available_middleware(request: Request, call_next):
+    if request.method != "OPTIONS" and request.url.path.startswith("/api/") and not is_mongo_connected():
+        await ensure_mongo_connected()
+    return await call_next(request)
+
+
+# Custom exception handlers to match the error JSON format expected by the frontend
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"message": exc.detail},
+        headers=getattr(exc, "headers", None),
+    )
+
+@app.exception_handler(Exception)
+async def general_exception_handler(request: Request, exc: Exception):
+    return JSONResponse(
+        status_code=500,
+        content={"message": "An unexpected error occurred. Please try again.", "details": str(exc)},
+    )
+
+# Upload directory
+UPLOAD_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "uploads"))
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+# Drive video cache directory  —  downloaded once, served to all viewers
+CACHE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "cache"))
+os.makedirs(CACHE_DIR, exist_ok=True)
+
+JWT_SECRET = os.getenv("JWT_SECRET", "SyncStreamSecretKeyMustBeAtLeast256BitsLongForHMACSHA256AlgorithmSyncStreamSecretKeyMustBeAtLeast256BitsLongForHMACSHA256Algorithm")
+SECRET_KEY = JWT_SECRET.encode('utf-8') if isinstance(JWT_SECRET, str) else JWT_SECRET
+
+def base64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b'=').decode('utf-8')
+
+def base64url_decode(data: str) -> bytes:
+    padding = '=' * (4 - (len(data) % 4))
+    return base64.urlsafe_b64decode(data + padding)
+
+def create_jwt(username: str) -> str:
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {
+        "sub": username,
+        "iat": int(time.time()),
+        "exp": int(time.time()) + 86400
+    }
+    header_encoded = base64url_encode(json.dumps(header).encode('utf-8'))
+    payload_encoded = base64url_encode(json.dumps(payload).encode('utf-8'))
+    
+    signature_base = f"{header_encoded}.{payload_encoded}".encode('utf-8')
+    signature = hmac.new(SECRET_KEY, signature_base, hashlib.sha256).digest()
+    signature_encoded = base64url_encode(signature)
+    
+    return f"{header_encoded}.{payload_encoded}.{signature_encoded}"
+
+def verify_jwt(token: str) -> str:
+    try:
+        parts = token.split('.')
+        if len(parts) != 3:
+            raise ValueError("Invalid token format")
+        
+        header_encoded, payload_encoded, signature_encoded = parts
+        signature_base = f"{header_encoded}.{payload_encoded}".encode('utf-8')
+        expected_signature = hmac.new(SECRET_KEY, signature_base, hashlib.sha256).digest()
+        expected_signature_encoded = base64url_encode(expected_signature)
+        
+        if not hmac.compare_digest(signature_encoded, expected_signature_encoded):
+            raise ValueError("Signature mismatch")
+            
+        payload = json.loads(base64url_decode(payload_encoded).decode('utf-8'))
+        if payload.get("exp", 0) < time.time():
+            raise ValueError("Token expired")
+        if payload.get("purpose") is not None:
+            raise ValueError("Invalid token purpose")
+            
+        return payload["sub"]
+    except Exception as e:
+        raise ValueError(f"Token verification failed: {e}")
+
+
+def create_google_link_token(
+    *,
+    user_id: str,
+    google_sub: str,
+    email: str,
+    display_name: str = "",
+    account_type: Optional[str] = None,
+) -> str:
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {
+        "purpose": "google_account_link",
+        "uid": user_id,
+        "sub": google_sub,
+        "email": email,
+        "name": display_name,
+        "iat": int(time.time()),
+        "exp": int(time.time()) + 300,
+    }
+    if account_type in {"VIEWER", "ADMIN"}:
+        payload["accountType"] = account_type
+    header_encoded = base64url_encode(json.dumps(header).encode("utf-8"))
+    payload_encoded = base64url_encode(json.dumps(payload).encode("utf-8"))
+    signature_base = f"{header_encoded}.{payload_encoded}".encode("utf-8")
+    signature = hmac.new(SECRET_KEY, signature_base, hashlib.sha256).digest()
+    return f"{header_encoded}.{payload_encoded}.{base64url_encode(signature)}"
+
+
+def verify_google_link_token(token: str) -> dict:
+    try:
+        parts = token.split(".")
+        if len(parts) != 3:
+            raise ValueError("Invalid link token")
+        header_encoded, payload_encoded, signature_encoded = parts
+        signature_base = f"{header_encoded}.{payload_encoded}".encode("utf-8")
+        expected_signature = hmac.new(SECRET_KEY, signature_base, hashlib.sha256).digest()
+        if not hmac.compare_digest(signature_encoded, base64url_encode(expected_signature)):
+            raise ValueError("Invalid link token signature")
+        payload = json.loads(base64url_decode(payload_encoded).decode("utf-8"))
+        if payload.get("purpose") != "google_account_link":
+            raise ValueError("Invalid link token purpose")
+        if payload.get("exp", 0) < time.time():
+            raise ValueError("Account linking session expired. Please click Continue with Google again.")
+        return payload
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("Invalid or expired account linking session.") from exc
+
+# Database context manager and session config
+from contextlib import contextmanager
+from . import models
+import bcrypt
+
+# Auto-create tables on startup
+import logging
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+logger = logging.getLogger("movbee")
+
+Base.metadata.create_all(bind=engine)
+logger.info("Database connection established and tables validated.")
+
+def upload_file_to_cloud(file_name: str, content: bytes, content_type: str) -> Optional[str]:
+    """
+    Upload a file to Supabase Storage if configured.
+    Returns the public download URL if successful, or None to fallback to local storage.
+    """
+    supabase_url = os.getenv("SUPABASE_URL")
+    supabase_key = os.getenv("SUPABASE_KEY")
+    supabase_bucket = os.getenv("SUPABASE_BUCKET", "videos")
+    
+    if supabase_url and supabase_key:
+        logger.info(f"Cloud storage configured. Uploading {file_name} to Supabase Storage bucket '{supabase_bucket}'...")
+        try:
+            base_url = supabase_url.rstrip("/")
+            upload_url = f"{base_url}/storage/v1/object/{supabase_bucket}/{file_name}"
+            headers = {
+                "Authorization": f"Bearer {supabase_key}",
+                "apikey": supabase_key,
+                "Content-Type": content_type
+            }
+            r = http_requests.post(upload_url, headers=headers, data=content)
+            if r.status_code == 200:
+                public_url = f"{base_url}/storage/v1/object/public/{supabase_bucket}/{file_name}"
+                logger.info(f"Supabase upload successful! Public URL: {public_url}")
+                return public_url
+            else:
+                logger.error(f"Supabase upload failed: status_code={r.status_code}, response={r.text}")
+        except Exception as e:
+            logger.error(f"Error during Supabase upload: {e}")
+    return None
+
+@contextmanager
+def db_session():
+    db = SessionLocal()
+    try:
+        yield db
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+# Password hashing using bcrypt
+def hash_password(password: str) -> str:
+    salt = bcrypt.gensalt()
+    return bcrypt.hashpw(password.encode('utf-8'), salt).decode('utf-8')
+
+def verify_password(plain_password: str, hashed_password: str | None) -> bool:
+    if not plain_password or not hashed_password:
+        return False
+    try:
+        return bcrypt.checkpw(plain_password.encode('utf-8'), hashed_password.encode('utf-8'))
+    except Exception:
+        return False
+
+# Stage 3A: User identity cache and MongoDB repository bridge (keeps SQLite rooms compatible
+# without auto-seeding credentials or writing MongoDB users into SQLite).
+_mongo_user_cache_lock = threading.Lock()
+_mongo_user_summary_cache: Dict[str, SimpleNamespace] = {}
+_sync_mongo_client: Optional[MongoClient] = None
+_sync_mongo_db = None
+
+
+def _api_user_id(user_doc: dict):
+    """Return integer legacyId when present, otherwise MongoDB ObjectId string."""
+    legacy_id = user_doc.get("legacyId")
+    if legacy_id is not None:
+        return int(legacy_id)
+    return str(user_doc["_id"])
+
+
+def _cache_user_summary(user_doc: Optional[dict]) -> Optional[SimpleNamespace]:
+    """Cache lightweight public user summary for sync room-creator hydration."""
+    if not user_doc:
+        return None
+    summary = SimpleNamespace(
+        id=_api_user_id(user_doc),
+        username=user_doc["username"],
+        role=user_doc.get("role") or "ROLE_VIEWER",
+    )
+    keys = {
+        str(user_doc["_id"]),
+        str(summary.id),
+        f"u:{user_doc['username']}",
+    }
+    if user_doc.get("legacyId") is not None:
+        keys.add(str(user_doc["legacyId"]))
+    with _mongo_user_cache_lock:
+        for key in keys:
+            _mongo_user_summary_cache[key] = summary
+    return summary
+
+
+def _clear_user_summary_cache() -> None:
+    """Clear in-memory Mongo user summary cache (used in isolated tests)."""
+    with _mongo_user_cache_lock:
+        _mongo_user_summary_cache.clear()
+
+
+def _close_sync_mongo_client() -> None:
+    """Close optional sync read-only MongoDB fallback client cleanly on shutdown."""
+    global _sync_mongo_client, _sync_mongo_db
+    with _mongo_user_cache_lock:
+        client = _sync_mongo_client
+        _sync_mongo_client = None
+        _sync_mongo_db = None
+    if client is not None:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+def _get_user_repo() -> UserRepository:
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB user database is unavailable")
+    return UserRepository(mongo_db)
+
+
+def _get_sync_mongo_db():
+    """Lazy read-only PyMongo sync handle used only if sync SQLAlchemy room lookup hits a cold cache."""
+    global _sync_mongo_client, _sync_mongo_db
+    mongo_db = get_mongo_database()
+    if mongo_db is None or isinstance(mongo_db, dict):
+        return None
+    with _mongo_user_cache_lock:
+        if _sync_mongo_db is not None:
+            return _sync_mongo_db
+        uri, db_name, timeout_ms = get_mongo_settings()
+        if not uri:
+            return None
+        _sync_mongo_client = MongoClient(
+            uri,
+            serverSelectionTimeoutMS=timeout_ms,
+            connectTimeoutMS=timeout_ms,
+        )
+        _sync_mongo_db = _sync_mongo_client.get_database(db_name, codec_options=MONGO_CODEC_OPTIONS)
+        return _sync_mongo_db
+
+
+def _resolve_creator_from_mongo_sync(creator_id) -> Optional[SimpleNamespace]:
+    if creator_id is None:
+        return None
+    key = str(creator_id)
+    with _mongo_user_cache_lock:
+        cached = _mongo_user_summary_cache.get(key)
+    if cached is not None:
+        return cached
+
+    mongo_db = get_mongo_database()
+    if isinstance(mongo_db, dict) and "users" in mongo_db and hasattr(mongo_db["users"], "docs"):
+        for doc in mongo_db["users"].docs:
+            if str(doc.get("_id")) == key or (doc.get("legacyId") is not None and str(doc.get("legacyId")) == key):
+                return _cache_user_summary(doc)
+        return None
+
+    sync_db = _get_sync_mongo_db()
+    if sync_db is None:
+        return None
+    users_col = sync_db["users"]
+    query = None
+    if ObjectId.is_valid(key):
+        query = {"_id": ObjectId(key)}
+    elif key.lstrip("-").isdigit():
+        query = {"legacyId": int(key)}
+    if query is None:
+        return None
+    doc = users_col.find_one(query, {"passwordHash": 0})
+    return _cache_user_summary(doc)
+
+
+def _hydrate_room_creator(room):
+    """Attach MongoDB creator summary as a detached ORM User onto SQLite Room instances cleanly."""
+    if room is not None and room.creator is None and room.creator_id is not None:
+        creator_ns = _resolve_creator_from_mongo_sync(room.creator_id)
+        if creator_ns is not None:
+            creator_orm = models.User(
+                id=creator_ns.id,
+                username=creator_ns.username,
+                password_hash="",
+                role=creator_ns.role,
+                active=True,
+            )
+            make_transient_to_detached(creator_orm)
+            set_committed_value(room, "creator", creator_orm)
+    return room
+
+# Ephemeral room-scoped latest approximate locations and drive caches (NO location history stored)
+room_locations_db: Dict[str, Dict[str, dict]] = {}  # room_code -> {username: location_dict}
+locations_db = room_locations_db  # Compatibility alias for existing test cleanup
+drive_cache_db: Dict[str, dict] = {}
+_cache_lock = threading.Lock()
+viewer_ready_db: Dict[str, Dict[str, float]] = {}
+room_playback_runtime: Dict[str, dict] = {}  # room_code -> {playbackRate, provider, fileId, sessionId, updatedAtMs}
+
+
+def _clear_user_room_location(room_code: str, username: str) -> bool:
+    bucket = room_locations_db.get(room_code)
+    if not bucket:
+        return False
+    removed = bucket.pop(username, None) is not None
+    if not bucket:
+        room_locations_db.pop(room_code, None)
+    return removed
+
+
+def _clear_all_room_locations(room_code: str) -> None:
+    room_locations_db.pop(room_code, None)
+
+
+def _format_approximate_region(lat: float, lng: float) -> str:
+    ns = "N" if lat >= 0 else "S"
+    ew = "E" if lng >= 0 else "W"
+    return f"~{abs(lat):.2f}° {ns}, {abs(lng):.2f}° {ew}"
+
+
+def _validate_and_round_coordinates(latitude: object, longitude: object) -> tuple[float, float]:
+    if latitude is None or longitude is None or isinstance(latitude, bool) or isinstance(longitude, bool):
+        raise ValueError("Latitude and longitude must be finite numbers.")
+    try:
+        raw_lat = float(latitude)
+        raw_lng = float(longitude)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Latitude and longitude must be valid numbers.") from exc
+    if not (math.isfinite(raw_lat) and math.isfinite(raw_lng)):
+        raise ValueError("Latitude and longitude must be finite numbers.")
+    if raw_lat < -90.0 or raw_lat > 90.0 or raw_lng < -180.0 or raw_lng > 180.0:
+        raise ValueError("Coordinates out of valid range (latitude [-90, 90], longitude [-180, 180]).")
+    return round(raw_lat, 2), round(raw_lng, 2)
+
+
+def _store_room_approximate_location(
+    *,
+    room_code: str,
+    username: str,
+    full_name: Optional[str],
+    latitude: float,
+    longitude: float,
+) -> tuple[dict, bool]:
+    now_mono = time.monotonic()
+    bucket = room_locations_db.setdefault(room_code, {})
+    prev_loc = bucket.get(username)
+    changed = (
+        prev_loc is None
+        or abs(latitude - float(prev_loc.get("latitude", 0.0))) > 1e-4
+        or abs(longitude - float(prev_loc.get("longitude", 0.0))) > 1e-4
+        or (now_mono - float(prev_loc.get("_monoTs", 0.0))) >= 45.0
+    )
+    loc = {
+        "username": username,
+        "roomCode": room_code,
+        "fullName": full_name or username,
+        "latitude": latitude,
+        "longitude": longitude,
+        "approximateRegion": _format_approximate_region(latitude, longitude),
+        "enabled": True,
+        "lastUpdated": format_iso_utc(utc_now()),
+        "_monoTs": now_mono,
+    }
+    bucket[username] = loc
+    return {k: v for k, v in loc.items() if k != "_monoTs"}, changed
+
+EMAIL_VALIDATION_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$")
+USERNAME_VALIDATION_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
+
+
+def _validate_registration_inputs(
+    username: str,
+    email: str,
+    password: str,
+    confirm_password: str,
+    full_name: Optional[str] = None,
+) -> tuple[str, str, Optional[str]]:
+    clean_full_name: Optional[str] = None
+    if full_name is not None:
+        stripped_name = full_name.strip()
+        if len(stripped_name) < 2 or len(stripped_name) > 80:
+            raise ValueError("Full name must be between 2 and 80 characters.")
+        clean_full_name = stripped_name
+
+    clean_username = (username or "").strip()
+    if not USERNAME_VALIDATION_RE.match(clean_username):
+        raise ValueError("Username must be 3-32 characters using letters, numbers, '_', '.', or '-'.")
+
+    norm_email = normalize_email(email)
+    if not norm_email or len(norm_email) > 254 or not EMAIL_VALIDATION_RE.match(norm_email) or ".." in norm_email:
+        raise ValueError("Please enter a valid email address.")
+
+    if not password or len(password) < 8 or len(password) > 128:
+        raise ValueError("Password must be between 8 and 128 characters.")
+    if not any(ch.isupper() for ch in password) or not any(ch.islower() for ch in password) or not any(ch.isdigit() for ch in password):
+        raise ValueError("Password must include uppercase, lowercase, and numeric characters.")
+
+    if password != confirm_password:
+        raise ValueError("Passwords do not match.")
+
+    return clean_username, norm_email, clean_full_name
+
+
+def _extract_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else ""
+
+
+# Pydantic models for request validation
+class RegisterRequest(BaseModel):
+    fullName: Optional[str] = None
+    username: str
+    email: str
+    password: str
+    confirmPassword: str
+    accountType: Optional[str] = "VIEWER"
+    role: Optional[str] = None
+
+
+class AdminAuthorizationCreateRequest(BaseModel):
+    email: str
+    expiresInHours: Optional[int] = 168
+
+
+class RoomPermissionUpdateRequest(BaseModel):
+    permissionLevel: str
+    canManageParticipants: Optional[bool] = False
+
+
+class RoomLocationSharingRequest(BaseModel):
+    enabled: bool
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+
+
+class RoomLocationUpdateRequest(BaseModel):
+    latitude: float
+    longitude: float
+
+class VerifyEmailRequest(BaseModel):
+    email: str
+    pin: str
+
+class ResendVerificationRequest(BaseModel):
+    email: str
+
+class LoginRequest(BaseModel):
+    username: Optional[str] = None
+    identifier: Optional[str] = None
+    email: Optional[str] = None
+    password: str
+    expectedRole: Optional[str] = None
+
+class GoogleAuthRequest(BaseModel):
+    credential: Optional[str] = None
+    idToken: Optional[str] = None
+    expectedRole: Optional[str] = None
+    accountType: Optional[str] = None
+
+class GoogleLinkRequest(BaseModel):
+    linkToken: str
+    password: str
+    expectedRole: Optional[str] = None
+    accountType: Optional[str] = None
+
+class RoomRequest(BaseModel):
+    name: str
+    password: Optional[str] = None
+
+class JoinRoomRequest(BaseModel):
+    password: Optional[str] = None
+
+class LocalVideoMetadataRequest(BaseModel):
+    title: str
+    fileName: str
+    size: int
+    duration: float
+    resolution: Optional[str] = "Unknown"
+    checksum: Optional[str] = None
+
+# Video serializer
+def serialize_video(v):
+    if not v:
+        return None
+    return {
+        "id": v.id,
+        "title": v.title,
+        "description": v.description,
+        "fileName": v.local_path,
+        "contentType": v.content_type,
+        "size": v.file_size,
+        "duration": v.duration,
+        "thumbnailUrl": None,
+        "uploadDate": v.upload_date,
+        "checksum": v.checksum,
+        "downloadUrl": v.download_url,
+        "source": v.source,
+        "driveFileId": v.drive_file_id,
+        "resolution": v.resolution
+    }
+
+def _get_room_repo() -> RoomRepository:
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+    return RoomRepository(mongo_db)
+
+
+def _get_membership_repo() -> RoomMembershipRepository:
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB membership database is unavailable")
+    return RoomMembershipRepository(mongo_db)
+
+
+def _compute_live_playback_snapshot(room_doc: dict, now_ms: Optional[int] = None) -> dict:
+    """Compute live authoritative playback timestamp without mutating MongoDB or disrupting watchers."""
+    ts_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    code = str(room_doc.get("code") or "")
+    playback = room_doc.get("playbackState") or {}
+    runtime = room_playback_runtime.get(code, {})
+
+    db_updated_ms: Optional[int] = None
+    if playback.get("lastUpdatedAt") is not None:
+        try:
+            db_updated_ms = int(playback["lastUpdatedAt"].timestamp() * 1000)
+        except Exception:
+            db_updated_ms = None
+
+    rt_updated_ms = runtime.get("updatedAtMs")
+    use_runtime = (
+        rt_updated_ms is not None
+        and runtime.get("currentTime") is not None
+        and (db_updated_ms is None or int(rt_updated_ms) >= db_updated_ms)
+    )
+
+    if use_runtime:
+        base_time = float(runtime.get("currentTime") or 0.0)
+        ref_ms = int(rt_updated_ms)
+        is_playing_now = bool(runtime.get("playing", playback.get("playing", False)))
+    else:
+        base_time = float(playback.get("currentTime") or 0.0)
+        ref_ms = int(rt_updated_ms) if rt_updated_ms is not None else db_updated_ms
+        is_playing_now = bool(playback.get("playing", False))
+
+    pb_rate = float(runtime.get("playbackRate", 1.0) or 1.0)
+    live_time = base_time
+    if is_playing_now and ref_ms:
+        elapsed_s = max(0.0, (ts_ms - int(ref_ms)) / 1000.0)
+        live_time = base_time + (elapsed_s * pb_rate)
+
+    return {
+        "playing": is_playing_now,
+        "currentTime": max(0.0, float(live_time)),
+        "playbackRate": pb_rate,
+        "updatedAtMs": ts_ms,
+        "provider": runtime.get("provider"),
+        "fileId": runtime.get("fileId"),
+        "controllerUsername": runtime.get("controllerUsername"),
+        "lastUpdatedById": str(playback.get("lastUpdatedById") or room_doc.get("creatorId") or ""),
+    }
+
+
+async def serialize_room_async(
+    room_doc: Optional[dict],
+    mongo_db=None,
+    *,
+    include_playback_state: bool = False,
+    viewer_username: Optional[str] = None,
+    viewer_user_id: Optional[str] = None,
+) -> Optional[dict]:
+    """Serialize a MongoDB room document with hybrid SQLite/Mongo video and creator compatibility."""
+    if not room_doc:
+        return None
+    if mongo_db is None:
+        mongo_db = get_mongo_database()
+
+    current_video_doc = None
+    current_video_payload = None
+    if room_doc.get("currentVideoId") is not None and mongo_db is not None:
+        current_video_doc = await VideoRepository(mongo_db).get_by_id(room_doc["currentVideoId"])
+    elif room_doc.get("currentVideoLegacyId") is not None:
+        with db_session() as db:
+            legacy_vid = db.query(models.Video).filter_by(id=int(room_doc["currentVideoLegacyId"])).first()
+            current_video_payload = serialize_video(legacy_vid)
+
+    creator_doc = None
+    if mongo_db is not None and room_doc.get("creatorId") is not None:
+        creator_doc = await UserRepository(mongo_db).get_by_id(room_doc["creatorId"])
+
+    payload = RoomRepository.serialize_room(
+        room_doc,
+        current_video_doc=current_video_doc,
+        current_video_payload=current_video_payload,
+        creator_doc=creator_doc,
+        include_playback_state=include_playback_state,
+    )
+    if payload is not None and include_playback_state and isinstance(payload.get("playbackState"), dict):
+        live = _compute_live_playback_snapshot(room_doc)
+        payload["playbackState"]["playing"] = live["playing"]
+        payload["playbackState"]["currentTime"] = live["currentTime"]
+        payload["playbackState"]["playbackRate"] = live["playbackRate"]
+        payload["playbackState"]["serverTimestamp"] = live["updatedAtMs"]
+    if payload is not None and creator_doc is not None and creator_doc.get("legacyId") is not None:
+        payload["creator"]["id"] = int(creator_doc["legacyId"])
+
+    if payload is not None and viewer_username:
+        is_owner = bool(viewer_user_id and RoomRepository.is_creator(room_doc, viewer_user_id))
+        if is_owner:
+            payload["myRoomPermission"] = "OWNER"
+            payload["canControlPlayback"] = True
+            payload["canManageParticipants"] = True
+        elif mongo_db is not None:
+            membership_doc = await RoomMembershipRepository(mongo_db).get_membership(
+                room_code=room_doc["code"], username=viewer_username
+            )
+            is_full = bool(
+                membership_doc
+                and bool(membership_doc.get("active", True))
+                and (membership_doc.get("permissionLevel") or "").upper() == PERMISSION_FULL_ACCESS
+            )
+            payload["myRoomPermission"] = PERMISSION_FULL_ACCESS if is_full else PERMISSION_STANDARD
+            payload["canControlPlayback"] = is_full
+            payload["canManageParticipants"] = bool(
+                is_full and membership_doc.get("canManageParticipants", False)
+            )
+        else:
+            payload["myRoomPermission"] = PERMISSION_STANDARD
+            payload["canControlPlayback"] = False
+            payload["canManageParticipants"] = False
+        payload["fullAccessCapabilities"] = list(ROOM_FULL_ACCESS_CAPABILITIES)
+    return payload
+
+
+# Legacy synchronous room/membership helpers removed (replaced by MongoDB async helpers).
+
+# Dependency to retrieve the current user from JWT token
+async def get_current_user(authorization: Optional[str] = Header(None)):
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Missing Authorization Header")
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Invalid Authorization Scheme")
+    token = authorization[len("Bearer "):]
+    try:
+        username = verify_jwt(token)
+        user_doc = await _get_user_repo().get_by_username(username)
+        if not user_doc:
+            raise HTTPException(status_code=401, detail="User not found")
+        if not bool(user_doc.get("active", True)):
+            raise HTTPException(status_code=401, detail="User account is inactive")
+        _cache_user_summary(user_doc)
+        return {
+            "id": _api_user_id(user_doc),
+            "mongoId": str(user_doc["_id"]),
+            "username": user_doc["username"],
+            "role": user_doc.get("role") or "ROLE_VIEWER",
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=401, detail=str(e))
+
+
+def _normalize_requested_login_role(expected_role: Optional[str]) -> Optional[str]:
+    clean = (expected_role or "").strip().upper()
+    if clean in {"ADMIN", "ROLE_ADMIN"}:
+        return "ADMIN"
+    if clean in {"VIEWER", "ROLE_VIEWER", "USER", "ROLE_USER"}:
+        return "VIEWER"
+    return None
+
+
+def _normalize_account_type(account_type: Optional[str]) -> str:
+    clean = (account_type or "").strip().upper()
+    if not clean or clean in {"VIEWER", "ROLE_VIEWER", "USER", "ROLE_USER"}:
+        return "VIEWER"
+    if clean in {"ADMIN", "ROLE_ADMIN"}:
+        return "ADMIN"
+    raise ValueError("Invalid account type. Choose Viewer or Admin.")
+
+
+async def require_admin(user: dict = Depends(get_current_user)) -> dict:
+    if user.get("role") != "ROLE_ADMIN":
+        raise HTTPException(status_code=403, detail="Admin privileges required")
+    return user
+
+
+# ── MongoDB Async Room Authorization Helpers (Stage 3B.1 REST endpoints) ──────
+async def ensure_room_membership_async(room_code: str, username: str) -> dict:
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    room_doc = await RoomRepository(mongo_db).get_by_code(room_code)
+    if not room_doc:
+        raise HTTPException(status_code=404, detail="Room not found")
+    if not bool(room_doc.get("active", True)):
+        raise HTTPException(status_code=410, detail="Room session has ended")
+
+    user_doc = await UserRepository(mongo_db).get_by_username(username)
+    if not user_doc or not bool(user_doc.get("active", True)):
+        raise HTTPException(status_code=401, detail="User not found or inactive")
+
+    if RoomRepository.is_creator(room_doc, user_doc["_id"]):
+        return room_doc
+
+    is_member = await RoomMembershipRepository(mongo_db).is_active_member(
+        room_code=room_code, username=username
+    )
+    if not is_member:
+        raise HTTPException(status_code=403, detail="Unauthorized: You are not a member of this room")
+    return room_doc
+
+
+async def require_room_creator_async(room_code: str, user: dict) -> dict:
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    room_doc = await RoomRepository(mongo_db).get_by_code(room_code)
+    if not room_doc:
+        raise HTTPException(status_code=404, detail="Room not found")
+    if not bool(room_doc.get("active", True)):
+        raise HTTPException(status_code=410, detail="Room session has ended")
+
+    user_doc = await UserRepository(mongo_db).get_by_username(user["username"])
+    if not user_doc or not bool(user_doc.get("active", True)):
+        raise HTTPException(status_code=401, detail="User not found or inactive")
+
+    mongo_id = user.get("mongoId") or str(user_doc["_id"])
+    if not RoomRepository.is_creator(room_doc, mongo_id):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the room owner can perform this action.",
+        )
+    return room_doc
+
+
+async def require_room_controller_async(room_code: str, user: dict) -> dict:
+    """Allow room owner OR an active room member granted room-level FULL_ACCESS."""
+    room_doc = await ensure_room_membership_async(room_code, user["username"])
+    if RoomRepository.is_creator(room_doc, user["mongoId"]):
+        return room_doc
+    mongo_db = get_mongo_database()
+    if mongo_db is not None and await RoomMembershipRepository(mongo_db).has_full_access(
+        room_code=room_code, username=user["username"]
+    ):
+        return room_doc
+    raise HTTPException(
+        status_code=403,
+        detail="Only the room host or a member with Full Access can control playback and queue.",
+    )
+
+
+async def require_room_permission_manager_async(room_code: str, user: dict) -> dict:
+    """Only the room owner or an application Administrator can grant or revoke Full Access."""
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    room_doc = await RoomRepository(mongo_db).get_by_code(room_code)
+    if not room_doc:
+        raise HTTPException(status_code=404, detail="Room not found")
+    if not bool(room_doc.get("active", True)):
+        raise HTTPException(status_code=410, detail="Room session has ended")
+
+    user_doc = await UserRepository(mongo_db).get_by_username(user["username"])
+    if not user_doc or not bool(user_doc.get("active", True)):
+        raise HTTPException(status_code=401, detail="User not found or inactive")
+
+    mongo_id = user.get("mongoId") or str(user_doc["_id"])
+    is_owner = RoomRepository.is_creator(room_doc, mongo_id)
+    is_admin_role = (user_doc.get("role") or "") == "ROLE_ADMIN"
+    if not is_owner and not is_admin_role:
+        raise HTTPException(
+            status_code=403,
+            detail="Only the room owner or an Admin can update room permissions.",
+        )
+    return room_doc
+
+
+async def has_room_full_access_async(room_code: str, username: str) -> bool:
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        return False
+    return await RoomMembershipRepository(mongo_db).has_full_access(
+        room_code=room_code, username=username
+    )
+
+
+async def get_active_members_async(room_code: str) -> set[str]:
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    membership_docs = await RoomMembershipRepository(mongo_db).list_by_room_code(
+        room_code, active_only=False
+    )
+    active_usernames = {
+        doc["username"]
+        for doc in membership_docs
+        if bool(doc.get("active", True)) and doc.get("username")
+    }
+    deactivated_usernames = {
+        doc["username"]
+        for doc in membership_docs
+        if not bool(doc.get("active", True)) and doc.get("username")
+    }
+
+    room_doc = await RoomRepository(mongo_db).get_by_code(room_code)
+    creator_username = (room_doc.get("creator") or {}).get("username") if room_doc else None
+    if creator_username and creator_username not in deactivated_usernames:
+        active_usernames.add(creator_username)
+
+    # Combine with in-memory connected members without ever overriding deactivated MongoDB memberships
+    for connected_user in room_manager.get_members(room_code):
+        if connected_user in active_usernames and connected_user not in deactivated_usernames:
+            active_usernames.add(connected_user)
+
+    return active_usernames
+
+
+# REST Endpoints
+@app.get("/health")
+async def health_check():
+    return {"status": "ok"}
+
+
+@app.get("/health/mongodb")
+async def mongodb_health_check():
+    health = await check_mongo_health()
+    status_code = 200 if health.get("pingOk") else 503
+    return JSONResponse(status_code=status_code, content=health)
+
+@app.post("/api/auth/register")
+async def register(req: RegisterRequest, request: Request):
+    try:
+        clean_username, norm_email, clean_full_name = _validate_registration_inputs(
+            req.username,
+            req.email,
+            req.password,
+            req.confirmPassword,
+            req.fullName,
+        )
+        requested_type = _normalize_account_type(req.accountType)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"message": str(exc)})
+
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    repo = UserRepository(mongo_db)
+    ver_repo = EmailVerificationRepository(mongo_db)
+    client_ip = _extract_client_ip(request)
+
+    by_username = await repo.get_by_username(clean_username)
+    by_email = await repo.get_by_email(norm_email)
+
+    pending_same_user = (
+        by_username is not None
+        and by_email is not None
+        and by_username.get("_id") == by_email.get("_id")
+        and by_username.get("emailVerified") is False
+        and not bool(by_username.get("active", True))
+        and (by_username.get("authProvider") or "local") == "local"
+    )
+
+    if not pending_same_user:
+        if by_username is not None:
+            return JSONResponse(status_code=400, content={"message": "Username is already taken!"})
+        if by_email is not None:
+            return JSONResponse(
+                status_code=400,
+                content={"message": "Unable to complete registration with that email address. Please sign in or verify your email."},
+            )
+
+    try:
+        await ver_repo.check_send_allowed(
+            email=norm_email,
+            client_ip=client_ip,
+            enforce_cooldown=True,
+        )
+    except VerificationRateLimitError as exc:
+        return JSONResponse(
+            status_code=429,
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+            content={"message": str(exc), "retryAfter": exc.retry_after_seconds},
+        )
+
+    hashed = hash_password(req.password)
+    try:
+        if pending_same_user:
+            user_doc = await repo.update_pending_registration(
+                by_username["_id"],
+                password_hash=hashed,
+                full_name=clean_full_name,
+                requested_account_type=requested_type,
+            )
+            if user_doc is None:
+                return JSONResponse(status_code=400, content={"message": "Unable to update pending registration."})
+        else:
+            # Never trust client-supplied roles on public registration; always start ROLE_USER until OTP + authorization verified.
+            user_doc = await repo.create_user(
+                username=clean_username,
+                email=norm_email,
+                email_verified=False,
+                password_hash=hashed,
+                role="ROLE_USER",
+                active=False,
+                auth_provider="local",
+                full_name=clean_full_name,
+                requested_account_type=requested_type,
+            )
+    except DuplicateResourceError:
+        return JSONResponse(status_code=400, content={"message": "Username or email is already registered."})
+
+    ver_doc, pin = await ver_repo.create_verification(
+        email=norm_email,
+        user_id=user_doc["_id"],
+        secret=JWT_SECRET,
+        client_ip=client_ip,
+    )
+
+    try:
+        await send_verification_pin_email(
+            to_email=norm_email,
+            username=clean_username,
+            pin=pin,
+            expires_minutes=EmailVerificationRepository.PIN_TTL_SECONDS // 60,
+        )
+    except (EmailConfigurationError, EmailDeliveryError):
+        await ver_repo.mark_delivery_failed(ver_doc["_id"])
+        return JSONResponse(
+            status_code=503,
+            content={"message": "Failed to send verification code right now. Please try again."},
+        )
+
+    await ver_repo.mark_delivered(ver_doc["_id"])
+    return {
+        "requiresVerification": True,
+        "email": norm_email,
+        "username": clean_username,
+        "fullName": user_doc.get("fullName"),
+        "accountType": requested_type,
+        "adminRequestStatus": None,
+        "expiresInSeconds": EmailVerificationRepository.PIN_TTL_SECONDS,
+        "resendCooldownSeconds": EmailVerificationRepository.RESEND_COOLDOWN_SECONDS,
+        "message": "Enter the verification code sent to your email.",
+    }
+
+
+@app.post("/api/auth/verify-email")
+async def verify_email_pin(req: VerifyEmailRequest):
+    norm_email = normalize_email(req.email)
+    if not norm_email or not EMAIL_VALIDATION_RE.match(norm_email):
+        return JSONResponse(status_code=400, content={"message": "Please provide a valid email address."})
+
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    ver_repo = EmailVerificationRepository(mongo_db)
+    outcome = await ver_repo.verify_pin(email=norm_email, pin=req.pin, secret=JWT_SECRET)
+    if not outcome.ok:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "verified": False,
+                "status": outcome.status,
+                "message": outcome.message,
+                "attemptsRemaining": outcome.attempts_remaining,
+            },
+        )
+
+    repo = UserRepository(mongo_db)
+    user_doc = await repo.get_by_id(outcome.user_id) if outcome.user_id else await repo.get_by_email(norm_email)
+    if not user_doc:
+        return JSONResponse(status_code=400, content={"verified": False, "message": "Account not found."})
+
+    requested_type = (user_doc.get("requestedAccountType") or "VIEWER").upper()
+    granted_role = "ROLE_ADMIN" if requested_type == "ADMIN" else None
+
+    verified_user = await repo.mark_email_verified(
+        user_doc["_id"],
+        granted_role=granted_role,
+    )
+    if not verified_user:
+        return JSONResponse(status_code=400, content={"verified": False, "message": "Unable to activate account."})
+
+    if granted_role == "ROLE_ADMIN":
+        await PermissionAuditRepository(mongo_db).record_event(
+            event_type="ADMIN_REGISTERED",
+            actor_username=verified_user["username"],
+            actor_user_id=verified_user["_id"],
+            target_user_id=verified_user["_id"],
+            target_username=verified_user["username"],
+            target_email=norm_email,
+            permission_level="ROLE_ADMIN",
+            summary=f"{verified_user['username']} registered an Admin account.",
+        )
+
+    _cache_user_summary(verified_user)
+    final_role = verified_user.get("role") or "ROLE_USER"
+    effective_type = "ADMIN" if final_role == "ROLE_ADMIN" else "VIEWER"
+    msg = (
+        "Your Admin account has been created successfully."
+        if final_role == "ROLE_ADMIN"
+        else "Your account has been created successfully."
+    )
+
+    return {
+        "verified": True,
+        "message": msg,
+        "username": verified_user["username"],
+        "fullName": verified_user.get("fullName"),
+        "email": norm_email,
+        "role": final_role,
+        "accountType": effective_type,
+        "adminRequestStatus": None,
+    }
+
+
+@app.post("/api/auth/resend-verification")
+async def resend_verification_pin(req: ResendVerificationRequest, request: Request):
+    norm_email = normalize_email(req.email)
+    if not norm_email or len(norm_email) > 254 or not EMAIL_VALIDATION_RE.match(norm_email):
+        return JSONResponse(status_code=400, content={"message": "Please provide a valid email address."})
+
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    ver_repo = EmailVerificationRepository(mongo_db)
+    repo = UserRepository(mongo_db)
+    client_ip = _extract_client_ip(request)
+
+    try:
+        await ver_repo.check_send_allowed(
+            email=norm_email,
+            client_ip=client_ip,
+            enforce_cooldown=True,
+        )
+    except VerificationRateLimitError as exc:
+        return JSONResponse(
+            status_code=429,
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+            content={"message": str(exc), "retryAfter": exc.retry_after_seconds},
+        )
+
+    generic_ok = {
+        "message": "If an unverified account exists for this email, a new verification PIN has been sent.",
+        "expiresInSeconds": EmailVerificationRepository.PIN_TTL_SECONDS,
+        "resendCooldownSeconds": EmailVerificationRepository.RESEND_COOLDOWN_SECONDS,
+    }
+
+    user_doc = await repo.get_by_email(norm_email)
+    if not user_doc or user_doc.get("emailVerified") is not False:
+        return generic_ok
+
+    ver_doc, pin = await ver_repo.create_verification(
+        email=norm_email,
+        user_id=user_doc["_id"],
+        secret=JWT_SECRET,
+        client_ip=client_ip,
+    )
+
+    try:
+        await send_verification_pin_email(
+            to_email=norm_email,
+            username=user_doc["username"],
+            pin=pin,
+            expires_minutes=EmailVerificationRepository.PIN_TTL_SECONDS // 60,
+        )
+    except (EmailConfigurationError, EmailDeliveryError):
+        await ver_repo.mark_delivery_failed(ver_doc["_id"])
+        return JSONResponse(
+            status_code=503,
+            content={"message": "Failed to send verification email right now. Please try again."},
+        )
+
+    await ver_repo.mark_delivered(ver_doc["_id"])
+    return generic_ok
+
+
+@app.post("/api/auth/login")
+async def login(req: LoginRequest):
+    identifier = (req.identifier or req.username or req.email or "").strip()
+    if not identifier or not req.password:
+        raise HTTPException(status_code=401, detail="Incorrect email or password. Please try again.")
+
+    repo = _get_user_repo()
+    user_doc = await repo.get_by_username_or_email(identifier)
+    if not user_doc or not verify_password(req.password, user_doc.get("passwordHash")):
+        raise HTTPException(status_code=401, detail="Incorrect email or password. Please try again.")
+
+    if user_doc.get("emailVerified") is False:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "detail": "Please verify your email before logging in.",
+                "message": "Please verify your email before logging in.",
+                "requiresVerification": True,
+                "email": user_doc.get("email"),
+            },
+        )
+
+    if not bool(user_doc.get("active", True)):
+        raise HTTPException(status_code=401, detail="Your account is inactive. Please contact an Admin.")
+
+    actual_role = user_doc.get("role") or "ROLE_VIEWER"
+    if _normalize_requested_login_role(req.expectedRole) == "ADMIN" and actual_role != "ROLE_ADMIN":
+        raise HTTPException(
+            status_code=403,
+            detail="Admin access denied. This account does not have Admin permissions.",
+        )
+
+    _cache_user_summary(user_doc)
+    token = create_jwt(user_doc["username"])
+    return {
+        "token": token,
+        "tokenType": "Bearer",
+        "username": user_doc["username"],
+        "fullName": user_doc.get("fullName") or user_doc.get("displayName"),
+        "role": actual_role,
+        "requestedAccountType": user_doc.get("requestedAccountType") or ("ADMIN" if actual_role == "ROLE_ADMIN" else "VIEWER"),
+        "adminRequestStatus": None,
+    }
+
+
+def _build_google_username_base(email: str, display_name: str) -> str:
+    local = (email.split("@")[0] if "@" in email else display_name or "user").strip()
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]", "_", local).strip("._-")
+    if len(cleaned) < 3:
+        cleaned = f"user_{cleaned}" if cleaned else "sync_user"
+    return cleaned[:24]
+
+
+@app.post("/api/auth/google")
+async def google_sign_in(req: GoogleAuthRequest):
+    requested_type = None
+    if req.accountType is not None:
+        try:
+            requested_type = _normalize_account_type(req.accountType)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    credential = (req.credential or req.idToken or "").strip()
+    try:
+        identity = await verify_google_id_token(credential)
+    except GoogleAuthConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except GoogleTokenInvalidError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+    repo = UserRepository(mongo_db)
+    audit_repo = PermissionAuditRepository(mongo_db)
+    requested_mode = None if requested_type is not None else _normalize_requested_login_role(req.expectedRole)
+
+    # Case B & D: Returning user identified by immutable verified Google sub always retains their stored role
+    by_sub = await repo.get_by_google_sub(identity.sub)
+    if by_sub is not None:
+        if not bool(by_sub.get("active", True)):
+            raise HTTPException(status_code=401, detail="Your account is inactive. Please contact an Admin.")
+        actual_role = by_sub.get("role") or "ROLE_VIEWER"
+        if requested_mode == "ADMIN" and actual_role != "ROLE_ADMIN":
+            raise HTTPException(
+                status_code=403,
+                detail="This Google account does not have Admin access.",
+            )
+
+        _cache_user_summary(by_sub)
+        token = create_jwt(by_sub["username"])
+        return {
+            "token": token,
+            "tokenType": "Bearer",
+            "username": by_sub["username"],
+            "fullName": by_sub.get("fullName") or by_sub.get("displayName"),
+            "role": actual_role,
+            "requestedAccountType": by_sub.get("requestedAccountType") or ("ADMIN" if actual_role == "ROLE_ADMIN" else "VIEWER"),
+            "adminRequestStatus": None,
+            "isNewUser": False,
+        }
+
+    # Case C: Existing account with matching email not yet linked to this Google sub
+    by_email = await repo.get_by_email(identity.email)
+    if by_email is not None:
+        existing_sub = by_email.get("googleSub")
+        if existing_sub and existing_sub != identity.sub:
+            raise HTTPException(status_code=409, detail="This email is already linked to another Google account.")
+        if by_email.get("emailVerified") is False:
+            raise HTTPException(
+                status_code=403,
+                detail="Please verify your email address before linking Google Sign-In.",
+            )
+        if not bool(by_email.get("active", True)):
+            raise HTTPException(status_code=401, detail="Your account is inactive. Please contact an Admin.")
+        if not by_email.get("passwordHash"):
+            raise HTTPException(status_code=409, detail="Existing account cannot be linked automatically.")
+        if requested_mode == "ADMIN" and (by_email.get("role") or "ROLE_VIEWER") != "ROLE_ADMIN":
+            raise HTTPException(
+                status_code=403,
+                detail="Admin access denied. This account does not have Admin permissions.",
+            )
+
+        link_token = create_google_link_token(
+            user_id=str(by_email["_id"]),
+            google_sub=identity.sub,
+            email=identity.email,
+            display_name=identity.name,
+            account_type=requested_type,
+        )
+        return {
+            "requiresAccountLink": True,
+            "linkToken": link_token,
+            "email": identity.email,
+            "username": by_email["username"],
+            "requestedAccountType": requested_type or (by_email.get("requestedAccountType") or "VIEWER"),
+            "message": "An account with this email already exists. Enter your Movbee password to connect Google Sign-In.",
+        }
+
+    if requested_mode == "ADMIN":
+        raise HTTPException(
+            status_code=403,
+            detail="No Admin account exists for this Google account.",
+        )
+
+    effective_account_type = requested_type or "VIEWER"
+    target_role = "ROLE_ADMIN" if effective_account_type == "ADMIN" else "ROLE_USER"
+
+    # Case A: Brand new Google user -> assign selected registration role directly
+    import secrets as _secrets
+
+    base_name = _build_google_username_base(identity.email, identity.name)
+    created_user = None
+    for attempt in range(6):
+        candidate = base_name if attempt == 0 else f"{base_name[:20]}_{_secrets.token_hex(2)}"
+        if await repo.get_by_username(candidate) is not None:
+            continue
+        try:
+            created_user = await repo.create_user(
+                username=candidate,
+                password_hash=None,
+                role=target_role,
+                active=True,
+                email=identity.email,
+                email_verified=True,
+                auth_provider="google",
+                full_name=identity.name or candidate,
+                display_name=identity.name or candidate,
+                google_sub=identity.sub,
+                requested_account_type=effective_account_type,
+            )
+            break
+        except DuplicateResourceError:
+            if await repo.get_by_google_sub(identity.sub) is not None:
+                created_user = await repo.get_by_google_sub(identity.sub)
+                break
+            continue
+
+    if created_user is None:
+        raise HTTPException(status_code=409, detail="Could not create a unique username. Please try again.")
+
+    if created_user.get("role") == "ROLE_ADMIN":
+        await audit_repo.record_event(
+            event_type="ADMIN_REGISTERED_GOOGLE",
+            actor_username=created_user["username"],
+            actor_user_id=created_user["_id"],
+            target_user_id=created_user["_id"],
+            target_username=created_user["username"],
+            target_email=identity.email,
+            permission_level="ROLE_ADMIN",
+            summary=f"{created_user['username']} registered an Admin account with Google.",
+        )
+
+    _cache_user_summary(created_user)
+    token = create_jwt(created_user["username"])
+    return {
+        "token": token,
+        "tokenType": "Bearer",
+        "username": created_user["username"],
+        "fullName": created_user.get("fullName") or created_user.get("displayName"),
+        "role": created_user.get("role") or "ROLE_USER",
+        "requestedAccountType": created_user.get("requestedAccountType") or "VIEWER",
+        "adminRequestStatus": None,
+        "isNewUser": True,
+    }
+
+
+@app.post("/api/auth/google/link")
+async def link_google_account(req: GoogleLinkRequest):
+    if not req.password:
+        raise HTTPException(status_code=401, detail="Password is required to connect your account.")
+    try:
+        claims = verify_google_link_token(req.linkToken)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+
+    requested_type = claims.get("accountType")
+    if requested_type is None and req.accountType is not None:
+        try:
+            requested_type = _normalize_account_type(req.accountType)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+    repo = UserRepository(mongo_db)
+    user_doc = await repo.get_by_id(claims.get("uid", ""))
+    if not user_doc:
+        raise HTTPException(status_code=401, detail="Account not found.")
+    if not bool(user_doc.get("active", True)):
+        raise HTTPException(status_code=401, detail="Your account is inactive.")
+    if user_doc.get("emailVerified") is False:
+        raise HTTPException(status_code=403, detail="Please verify your email address before connecting Google Sign-In.")
+    if normalize_email(user_doc.get("email") or "") != normalize_email(claims.get("email") or ""):
+        raise HTTPException(status_code=401, detail="Account email mismatch.")
+
+    if not verify_password(req.password, user_doc.get("passwordHash")):
+        raise HTTPException(status_code=401, detail="Incorrect Movbee password. Please try again.")
+
+    actual_role = user_doc.get("role") or "ROLE_VIEWER"
+    if requested_type is None and _normalize_requested_login_role(req.expectedRole) == "ADMIN" and actual_role != "ROLE_ADMIN":
+        raise HTTPException(
+            status_code=403,
+            detail="Admin access denied. This account does not have Admin permissions.",
+        )
+
+    target_sub = str(claims.get("sub") or "").strip()
+    existing_sub = user_doc.get("googleSub")
+    if existing_sub and existing_sub != target_sub:
+        raise HTTPException(status_code=409, detail="This account is already linked to another Google account.")
+
+    try:
+        linked_user = await repo.link_google_account(
+            user_doc["_id"],
+            google_sub=target_sub,
+            email=claims["email"],
+            display_name=claims.get("name"),
+        )
+    except DuplicateResourceError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+    if not linked_user:
+        raise HTTPException(status_code=500, detail="Failed to connect Google account.")
+
+    _cache_user_summary(linked_user)
+    token = create_jwt(linked_user["username"])
+    final_role = linked_user.get("role") or "ROLE_VIEWER"
+    return {
+        "token": token,
+        "tokenType": "Bearer",
+        "username": linked_user["username"],
+        "fullName": linked_user.get("fullName") or linked_user.get("displayName"),
+        "role": final_role,
+        "requestedAccountType": linked_user.get("requestedAccountType") or ("ADMIN" if final_role == "ROLE_ADMIN" else "VIEWER"),
+        "adminRequestStatus": None,
+    }
+
+
+@app.get("/api/auth/me")
+async def get_current_user_profile(user: dict = Depends(get_current_user)):
+    repo = _get_user_repo()
+    user_doc = await repo.get_by_username(user["username"])
+    if not user_doc or not bool(user_doc.get("active", True)):
+        raise HTTPException(status_code=401, detail="User not found or inactive")
+    _cache_user_summary(user_doc)
+    profile = UserRepository.serialize_user(user_doc)
+    if profile is not None and user_doc.get("legacyId") is not None:
+        profile["legacyId"] = int(user_doc["legacyId"])
+    return profile
+
+@app.get("/api/admin/status")
+async def get_admin_status(user: dict = Depends(require_admin)):
+    return {"authorized": True, "username": user["username"], "role": user["role"]}
+
+
+@app.get("/api/admin/users")
+async def list_registered_users(
+    search: Optional[str] = Query(None),
+    user: dict = Depends(require_admin),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+    users = await UserRepository(mongo_db).list_users(search=search)
+    return {"users": users}
+
+
+@app.post("/api/admin/users/{user_id}/authorize-admin")
+async def authorize_existing_user_as_admin(
+    user_id: str,
+    user: dict = Depends(require_admin),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+    try:
+        updated = await UserRepository(mongo_db).grant_admin_role(
+            user_id,
+            granted_by_id=user["mongoId"],
+            granted_by_username=user["username"],
+        )
+    except InvalidIdentifierError:
+        raise HTTPException(status_code=400, detail="Invalid user identifier")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if updated is None:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    _cache_user_summary(updated)
+    await PermissionAuditRepository(mongo_db).record_event(
+        event_type="ADMIN_ROLE_GRANTED",
+        actor_username=user["username"],
+        actor_user_id=user["mongoId"],
+        target_user_id=updated["_id"],
+        target_username=updated["username"],
+        target_email=updated.get("email"),
+        permission_level="ROLE_ADMIN",
+        summary=f"{user['username']} authorized {updated['username']} as Admin.",
+    )
+    return {"user": UserRepository.serialize_user(updated)}
+
+
+@app.get("/api/admin/authorizations")
+async def list_admin_authorizations(user: dict = Depends(require_admin)):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+    invitations = await AdminAuthorizationRepository(mongo_db).list_invitations()
+    return {"authorizations": invitations}
+
+
+@app.post("/api/admin/authorizations")
+async def create_admin_authorization(
+    req: AdminAuthorizationCreateRequest,
+    user: dict = Depends(require_admin),
+):
+    norm_email = normalize_email(req.email)
+    if not norm_email or len(norm_email) > 254 or not EMAIL_VALIDATION_RE.match(norm_email) or ".." in norm_email:
+        raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    invite_doc = await AdminAuthorizationRepository(mongo_db).create_invitation(
+        email=norm_email,
+        invited_by_id=user["mongoId"],
+        invited_by_username=user["username"],
+        expires_in_hours=req.expiresInHours or 168,
+    )
+    await PermissionAuditRepository(mongo_db).record_event(
+        event_type="ADMIN_INVITE_CREATED",
+        actor_username=user["username"],
+        actor_user_id=user["mongoId"],
+        target_email=norm_email,
+        permission_level="ROLE_ADMIN",
+        summary=f"{user['username']} invited {norm_email} to create an Admin account.",
+    )
+    return {"authorization": AdminAuthorizationRepository.serialize_authorization(invite_doc)}
+
+
+@app.delete("/api/admin/authorizations/{auth_id}")
+async def revoke_admin_authorization(
+    auth_id: str,
+    user: dict = Depends(require_admin),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+    revoked = await AdminAuthorizationRepository(mongo_db).revoke_invitation(
+        auth_id, revoked_by_username=user["username"]
+    )
+    if revoked is None:
+        raise HTTPException(status_code=404, detail="Pending Admin invitation not found.")
+    await PermissionAuditRepository(mongo_db).record_event(
+        event_type="ADMIN_INVITE_REVOKED",
+        actor_username=user["username"],
+        actor_user_id=user["mongoId"],
+        target_email=revoked.get("email"),
+        permission_level="REVOKED",
+        summary=f"{user['username']} revoked Admin invitation for {revoked.get('email')}.",
+    )
+    return {"authorization": AdminAuthorizationRepository.serialize_authorization(revoked)}
+
+
+@app.get("/api/admin/permission-history")
+async def get_permission_history(
+    roomCode: Optional[str] = Query(None),
+    user: dict = Depends(require_admin),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+    events = await PermissionAuditRepository(mongo_db).list_recent(room_code=roomCode)
+    return {"events": events}
+
+
+# Video Management
+@app.post("/api/videos/upload")
+async def upload_video(
+    request: Request,
+    file: UploadFile = File(...),
+    title: str = Form(...),
+    description: Optional[str] = Form(None),
+    user: dict = Depends(require_admin),
+):
+    original_filename = file.filename
+    file_extension = os.path.splitext(original_filename)[1]
+    unique_filename = f"{uuid.uuid4()}{file_extension}"
+    
+    file_path = os.path.join(UPLOAD_DIR, unique_filename)
+    
+    content = await file.read()
+    with open(file_path, "wb") as f:
+        f.write(content)
+        
+    checksum = hashlib.sha256(content).hexdigest()
+    
+    with db_session() as db:
+        new_video = models.Video(
+            title=title,
+            description=description,
+            source="upload",
+            local_path=unique_filename,
+            file_size=len(content),
+            duration=180.0,
+            checksum=checksum,
+            content_type=file.content_type or "video/mp4"
+        )
+        db.add(new_video)
+        db.flush()
+        
+        base_url = str(request.base_url).rstrip("/")
+        new_video.download_url = f"{base_url}/api/videos/{new_video.id}/stream"
+        db.commit()
+        
+        serialized = serialize_video(new_video)
+        
+    return serialized
+
+@app.post("/api/videos/local-metadata")
+async def create_local_video_metadata(req: LocalVideoMetadataRequest, user: dict = Depends(require_admin)):
+    with db_session() as db:
+        new_video = models.Video(
+            title=req.title,
+            description=f"Local video file (Resolution: {req.resolution})",
+            source="local",
+            local_path=req.fileName,
+            file_size=req.size,
+            duration=req.duration,
+            checksum=req.checksum,
+            content_type="video/mp4",
+            resolution=req.resolution
+        )
+        db.add(new_video)
+        db.flush()
+        
+        new_video.download_url = None
+        db.commit()
+        
+        serialized = serialize_video(new_video)
+        
+    return serialized
+
+@app.get("/api/videos")
+async def get_videos(search: Optional[str] = Query(None)):
+    with db_session() as db:
+        query = db.query(models.Video)
+        if search:
+            query = query.filter(models.Video.title.ilike(f"%{search}%"))
+        video_list = query.all()
+        return [serialize_video(v) for v in video_list]
+
+@app.get("/api/videos/{video_id}")
+async def get_video(video_id: int):
+    with db_session() as db:
+        video = db.query(models.Video).filter_by(id=video_id).first()
+        if not video:
+            raise HTTPException(status_code=404, detail="Video not found")
+        return serialize_video(video)
+
+@app.delete("/api/videos/{video_id}")
+async def delete_video(video_id: int, user: dict = Depends(require_admin)):
+    with db_session() as db:
+        video = db.query(models.Video).filter_by(id=video_id).first()
+        if not video:
+            raise HTTPException(status_code=404, detail="Video not found")
+        
+        if video.local_path:
+            file_path = os.path.join(UPLOAD_DIR, video.local_path)
+            if os.path.exists(file_path):
+                try:
+                    os.remove(file_path)
+                except Exception:
+                    pass
+                    
+        db.delete(video)
+    return "Video deleted successfully"
+
+@app.get("/api/videos/{video_id}/stream")
+async def stream_video(video_id: int, request: Request, user: dict = Depends(get_current_user)):
+    with db_session() as db:
+        video = db.query(models.Video).filter_by(id=video_id).first()
+        if not video:
+            raise HTTPException(status_code=404, detail="Video not found")
+            
+        source = video.source
+        drive_file_id = video.drive_file_id
+        local_path = video.local_path
+        content_type = video.content_type
+        
+    if source == "drive":
+        return await stream_drive_video(drive_file_id, request, user=user)
+        
+    file_path = os.path.join(UPLOAD_DIR, local_path)
+    if not os.path.exists(file_path):
+        raise HTTPException(status_code=404, detail="Video file not found")
+        
+    range_header = request.headers.get("range")
+    file_size = os.path.getsize(file_path)
+    start, end = 0, file_size - 1
+    
+    if range_header:
+        range_value = range_header.strip().split("=")[-1]
+        parts = range_value.split("-")
+        if parts[0]:
+            start = int(parts[0])
+        if len(parts) > 1 and parts[1]:
+            end = int(parts[1])
+            
+    chunk_size = min(1024 * 1024, end - start + 1)
+    end = start + chunk_size - 1
+    
+    headers = {
+        "Content-Range": f"bytes {start}-{end}/{file_size}",
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(chunk_size),
+        "Content-Type": content_type,
+    }
+    
+    def file_iterator():
+        with open(file_path, "rb") as f:
+            f.seek(start)
+            bytes_to_read = chunk_size
+            while bytes_to_read > 0:
+                chunk = f.read(min(8192, bytes_to_read))
+                if not chunk:
+                    break
+                yield chunk
+                bytes_to_read -= len(chunk)
+                
+    return StreamingResponse(file_iterator(), status_code=206, headers=headers)
+
+# Room Management (MongoDB Stage 3B.1)
+async def generate_room_code_async(room_repo: RoomRepository) -> str:
+    import random
+    chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    while True:
+        code = "".join(random.choice(chars) for _ in range(6))
+        if not await room_repo.code_exists(code):
+            return code
+
+
+@app.post("/api/rooms")
+async def create_room(req: RoomRequest, user: dict = Depends(get_current_user)):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    room_repo = RoomRepository(mongo_db)
+    membership_repo = RoomMembershipRepository(mongo_db)
+
+    has_password = req.password is not None and req.password != ""
+    password_hash = hash_password(req.password) if has_password else None
+
+    room_doc = None
+    for _ in range(5):
+        code = await generate_room_code_async(room_repo)
+        try:
+            room_doc = await room_repo.create_room(
+                code=code,
+                name=req.name,
+                creator_id=user["mongoId"],
+                creator_username=user["username"],
+                creator_role=user["role"],
+                is_password_protected=has_password,
+                password_hash=password_hash,
+                active=True,
+            )
+            break
+        except DuplicateResourceError:
+            continue
+
+    if room_doc is None:
+        raise HTTPException(status_code=500, detail="Failed to allocate unique room code")
+
+    try:
+        await membership_repo.upsert_membership(
+            room_id=room_doc["_id"],
+            room_code=room_doc["code"],
+            user_id=user["mongoId"],
+            username=user["username"],
+        )
+    except Exception as exc:
+        logger.error("Failed to create creator membership for room %s; rolling back room", room_doc["code"])
+        try:
+            await room_repo.delete_by_id(room_doc["_id"])
+        except Exception as rollback_exc:
+            logger.error("Rollback deletion failed for room %s: %s", room_doc["code"], rollback_exc)
+            try:
+                await room_repo.set_active(room_doc["code"], False)
+            except Exception:
+                pass
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to initialize creator membership for room",
+        ) from exc
+
+    return await serialize_room_async(
+        room_doc,
+        mongo_db,
+        viewer_username=user["username"],
+        viewer_user_id=user["mongoId"],
+    )
+
+
+@app.get("/api/rooms")
+async def get_all_rooms(user: dict = Depends(get_current_user)):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    room_docs = await RoomRepository(mongo_db).list_rooms(active_only=False)
+    return [await serialize_room_async(doc, mongo_db) for doc in room_docs]
+
+
+@app.post("/api/rooms/join/{code}")
+async def join_room(
+    code: str,
+    req: Optional[JoinRoomRequest] = Body(default=None),
+    user: dict = Depends(get_current_user),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    room_repo = RoomRepository(mongo_db)
+    membership_repo = RoomMembershipRepository(mongo_db)
+
+    room_doc = await room_repo.get_by_code(code)
+    if not room_doc:
+        raise HTTPException(status_code=404, detail="Room not found")
+    if not bool(room_doc.get("active", True)):
+        raise HTTPException(status_code=410, detail="Room session has ended")
+
+    if bool(room_doc.get("isPasswordProtected", False)):
+        # Only the authenticated MongoDB room creator (by creatorId ObjectId) may bypass the room password.
+        is_creator = RoomRepository.is_creator(room_doc, user["mongoId"])
+        if not is_creator:
+            supplied_password = req.password if req is not None else None
+            if supplied_password is None or supplied_password == "":
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "message": "Room password required",
+                        "detail": "Room password required",
+                        "requiresPassword": True,
+                    },
+                )
+            if not verify_password(supplied_password, room_doc.get("passwordHash") or ""):
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "message": "Incorrect room password",
+                        "detail": "Incorrect room password",
+                        "requiresPassword": True,
+                    },
+                )
+
+    await membership_repo.upsert_membership(
+        room_id=room_doc["_id"],
+        room_code=room_doc["code"],
+        user_id=user["mongoId"],
+        username=user["username"],
+    )
+    # Sync browser control full-access set cleanly on join
+    membership_doc = await membership_repo.get_membership(room_code=room_doc["code"], username=user["username"])
+    is_full = bool(
+        membership_doc
+        and bool(membership_doc.get("active", True))
+        and (membership_doc.get("permissionLevel") or "").upper() == PERMISSION_FULL_ACCESS
+    )
+    host_username = (room_doc.get("creator") or {}).get("username") or ""
+    await browser_control_plane.set_full_access_user(room_doc["code"], host_username, user["username"], is_full)
+    await _broadcast_room_state(
+        room_doc,
+        mongo_db,
+        event_type="ROOM_MEMBER_JOINED",
+        actor_username=user["username"],
+        target_username=user["username"],
+        message=f"{user['username']} joined the room.",
+    )
+    return await serialize_room_async(
+        room_doc,
+        mongo_db,
+        include_playback_state=True,
+        viewer_username=user["username"],
+        viewer_user_id=user["mongoId"],
+    )
+
+
+@app.get("/api/rooms/{code}")
+async def get_room(code: str, user: dict = Depends(get_current_user)):
+    room_doc = await ensure_room_membership_async(code, user["username"])
+    return await serialize_room_async(
+        room_doc,
+        get_mongo_database(),
+        include_playback_state=True,
+        viewer_username=user["username"],
+        viewer_user_id=user["mongoId"],
+    )
+
+
+@app.get("/api/rooms/{code}/participants")
+async def get_participants(code: str, user: dict = Depends(get_current_user)):
+    await ensure_room_membership_async(code, user["username"])
+    return list(room_manager.get_members(code))
+
+
+async def _build_room_member_roster(room_doc: dict, mongo_db) -> list[dict]:
+    room_code = room_doc["code"]
+    creator_username = (room_doc.get("creator") or {}).get("username") or ""
+    online_members = room_manager.get_members(room_code)
+    room_locs = room_locations_db.get(room_code, {})
+    membership_docs = await RoomMembershipRepository(mongo_db).list_by_room_code(room_code, active_only=True)
+    user_repo = UserRepository(mongo_db)
+
+    seen: set[str] = set()
+    roster: list[dict] = []
+
+    for mdoc in membership_docs:
+        uname = mdoc.get("username")
+        if not uname or uname in seen:
+            continue
+        seen.add(uname)
+        udoc = await user_repo.get_by_username(uname)
+        acc_role = (udoc.get("role") if udoc else None) or "ROLE_VIEWER"
+        is_owner = RoomRepository.is_creator(room_doc, mdoc.get("userId")) or uname == creator_username
+        level = "OWNER" if is_owner else ((mdoc.get("permissionLevel") or PERMISSION_STANDARD).upper())
+        if level not in {"OWNER", PERMISSION_FULL_ACCESS, PERMISSION_STANDARD}:
+            level = PERMISSION_STANDARD
+        is_online = uname in online_members
+        sharing_enabled = bool(mdoc.get("locationSharingEnabled", False))
+        raw_loc = room_locs.get(uname) if sharing_enabled else None
+        approx_location = (
+            {
+                "latitude": raw_loc["latitude"],
+                "longitude": raw_loc["longitude"],
+                "approximateRegion": raw_loc.get("approximateRegion"),
+                "lastUpdated": raw_loc.get("lastUpdated"),
+            }
+            if raw_loc
+            else None
+        )
+        full_name = (udoc.get("fullName") or udoc.get("displayName")) if udoc else None
+        roster.append(
+            {
+                "username": uname,
+                "userId": str(mdoc.get("userId") or (udoc.get("_id") if udoc else "")),
+                "fullName": full_name or uname,
+                "accountRole": acc_role,
+                "accountTypeLabel": "Admin" if acc_role == "ROLE_ADMIN" else "Viewer",
+                "isCreator": is_owner,
+                "online": is_online,
+                "connectionStatus": "ACTIVE" if is_online else "OFFLINE",
+                "locationSharingEnabled": sharing_enabled,
+                "approximateLocation": approx_location,
+                "lastActivityAt": format_iso_utc(
+                    mdoc.get("lastActivityAt") or mdoc.get("updatedAt") or mdoc.get("joinedAt")
+                ),
+                "permissionLevel": level,
+                "permissionLabel": (
+                    "Authorized Administrative Access"
+                    if acc_role == "ROLE_ADMIN" and is_owner
+                    else "Full Room Access"
+                    if level in {"OWNER", PERMISSION_FULL_ACCESS}
+                    else "Standard Room Access"
+                ),
+                "hasFullAccess": is_owner or level == PERMISSION_FULL_ACCESS,
+                "canManageParticipants": is_owner
+                or bool(level == PERMISSION_FULL_ACCESS and mdoc.get("canManageParticipants", False)),
+                "grantedBy": mdoc.get("grantedBy"),
+                "grantedAt": format_iso_utc(mdoc.get("grantedAt")),
+            }
+        )
+
+    if creator_username and creator_username not in seen:
+        c_doc = await user_repo.get_by_username(creator_username)
+        acc_role = (c_doc.get("role") if c_doc else None) or "ROLE_ADMIN"
+        is_online = creator_username in online_members
+        full_name = (c_doc.get("fullName") or c_doc.get("displayName")) if c_doc else None
+        roster.insert(
+            0,
+            {
+                "username": creator_username,
+                "userId": str((c_doc.get("_id") if c_doc else None) or room_doc.get("creatorId") or ""),
+                "fullName": full_name or creator_username,
+                "accountRole": acc_role,
+                "accountTypeLabel": "Admin" if acc_role == "ROLE_ADMIN" else "Viewer",
+                "isCreator": True,
+                "online": is_online,
+                "connectionStatus": "ACTIVE" if is_online else "OFFLINE",
+                "locationSharingEnabled": False,
+                "approximateLocation": None,
+                "lastActivityAt": format_iso_utc(room_doc.get("updatedAt") or room_doc.get("createdAt")),
+                "permissionLevel": "OWNER",
+                "permissionLabel": "Authorized Administrative Access" if acc_role == "ROLE_ADMIN" else "Full Room Access",
+                "hasFullAccess": True,
+                "canManageParticipants": True,
+                "grantedBy": None,
+                "grantedAt": None,
+            },
+        )
+
+    roster.sort(
+        key=lambda item: (
+            0 if item["isCreator"] else 1 if item["hasFullAccess"] else 2,
+            0 if item["online"] else 1,
+            item["username"].lower(),
+        )
+    )
+    return roster
+
+
+def _extract_room_locations_from_roster(room_code: str, roster: list[dict]) -> list[dict]:
+    locations: list[dict] = []
+    for member in roster:
+        loc = member.get("approximateLocation")
+        if member.get("locationSharingEnabled") and loc:
+            locations.append(
+                {
+                    "username": member["username"],
+                    "userId": member.get("userId"),
+                    "fullName": member.get("fullName") or member["username"],
+                    "roomCode": room_code,
+                    "accountTypeLabel": member.get("accountTypeLabel", "Viewer"),
+                    "isCreator": bool(member.get("isCreator", False)),
+                    "permissionLevel": member.get("permissionLevel", "STANDARD"),
+                    "online": bool(member.get("online", False)),
+                    "connectionStatus": member.get("connectionStatus", "OFFLINE"),
+                    "latitude": loc["latitude"],
+                    "longitude": loc["longitude"],
+                    "approximateRegion": loc.get("approximateRegion"),
+                    "lastUpdated": loc.get("lastUpdated"),
+                    "enabled": True,
+                }
+            )
+    return locations
+
+
+def _compute_room_status_counts(roster: list[dict]) -> dict:
+    return {
+        "activeUsers": sum(1 for item in roster if item.get("online")),
+        "presentInRoom": len(roster),
+        "sharingLocation": sum(1 for item in roster if item.get("locationSharingEnabled")),
+    }
+
+
+async def _build_room_snapshot(room_doc: dict, mongo_db) -> dict:
+    roster = await _build_room_member_roster(room_doc, mongo_db)
+    locations = _extract_room_locations_from_roster(room_doc["code"], roster)
+    status_counts = _compute_room_status_counts(roster)
+    return {
+        "roomCode": room_doc["code"],
+        "roomName": room_doc.get("name"),
+        "fullAccessCapabilities": list(ROOM_FULL_ACCESS_CAPABILITIES),
+        "members": roster,
+        "locations": locations,
+        "statusCounts": status_counts,
+    }
+
+
+async def _broadcast_room_state(
+    room_doc: dict,
+    mongo_db,
+    *,
+    event_type: Optional[str] = None,
+    actor_username: Optional[str] = None,
+    target_username: Optional[str] = None,
+    message: Optional[str] = None,
+    extra: Optional[dict] = None,
+) -> dict:
+    snapshot = await _build_room_snapshot(room_doc, mongo_db)
+    code = room_doc["code"]
+    await room_manager.broadcast(
+        f"/topic/room/{code}/members",
+        json.dumps(
+            {
+                "roomCode": code,
+                "members": snapshot["members"],
+                "locations": snapshot["locations"],
+                "statusCounts": snapshot["statusCounts"],
+            }
+        ),
+    )
+    online_usernames = [m["username"] for m in snapshot["members"] if m.get("online")]
+    await room_manager.broadcast(
+        f"/topic/room/{code}/participants",
+        json.dumps(online_usernames),
+    )
+    if event_type:
+        event_payload = {
+            "type": event_type,
+            "roomCode": code,
+            "actorUsername": actor_username,
+            "targetUsername": target_username,
+            "message": message,
+            "statusCounts": snapshot["statusCounts"],
+            "timestamp": format_iso_utc(utc_now()),
+        }
+        if extra:
+            event_payload.update(extra)
+        await room_manager.broadcast(
+            f"/topic/room/{code}/events",
+            json.dumps(event_payload),
+        )
+    return snapshot
+
+
+async def _execute_remove_room_member(
+    room_doc: dict,
+    mongo_db,
+    *,
+    actor_username: str,
+    actor_user_id: Optional[str],
+    target_username: str,
+) -> dict:
+    room_code = room_doc["code"]
+    clean_target = (target_username or "").strip()
+    creator_username = (room_doc.get("creator") or {}).get("username") or ""
+    if not clean_target or clean_target == actor_username or clean_target == creator_username:
+        raise HTTPException(status_code=400, detail="Cannot kick or remove the room creator or yourself.")
+
+    target_doc = await UserRepository(mongo_db).get_by_username(clean_target)
+    if target_doc is None:
+        raise HTTPException(status_code=404, detail="User not found.")
+    if (target_doc.get("role") or "") == "ROLE_ADMIN":
+        raise HTTPException(status_code=400, detail="Cannot remove an administrator from the room.")
+
+    membership_repo = RoomMembershipRepository(mongo_db)
+    deactivated = await membership_repo.deactivate_membership(
+        room_code=room_code, username=clean_target
+    )
+    if not deactivated:
+        raise HTTPException(status_code=404, detail="User is not a member of this room.")
+
+    _clear_user_room_location(room_code, clean_target)
+    await PermissionAuditRepository(mongo_db).record_event(
+        event_type="ROOM_PARTICIPANT_KICKED",
+        actor_username=actor_username,
+        actor_user_id=actor_user_id,
+        target_user_id=target_doc["_id"],
+        target_username=clean_target,
+        room_code=room_code,
+        permission_level="REMOVED",
+        summary=f"{clean_target} was removed from room {room_code} by {actor_username}.",
+    )
+
+    room_manager.remove_member(room_code, clean_target)
+    await browser_control_plane.handle_user_kicked(room_code, clean_target)
+    await room_manager.broadcast(f"/topic/room/{room_code}/kick/{clean_target}", "kicked")
+
+    # Revoke active room topic subscriptions so removed user stops receiving room events immediately
+    for other_conn in list(room_manager.connections.values()):
+        if other_conn.username == clean_target:
+            for sid in [
+                k for k, v in other_conn.subscriptions.items()
+                if v.startswith(f"/topic/room/{room_code}/")
+            ]:
+                del other_conn.subscriptions[sid]
+            if other_conn.room_code == room_code:
+                other_conn.room_code = None
+
+    leave_msg = {
+        "sender": "System",
+        "content": f"{clean_target} was kicked by the host",
+        "type": "LEAVE",
+        "timestamp": datetime.now().isoformat(),
+    }
+    await room_manager.broadcast(f"/topic/room/{room_code}/chat", json.dumps(leave_msg))
+    await room_manager.broadcast(
+        f"/topic/room/{room_code}/location",
+        json.dumps(
+            {
+                "username": clean_target,
+                "roomCode": room_code,
+                "enabled": False,
+                "removed": True,
+                "lastUpdated": format_iso_utc(utc_now()),
+            }
+        ),
+    )
+    return await _broadcast_room_state(
+        room_doc,
+        mongo_db,
+        event_type="ROOM_MEMBER_REMOVED",
+        actor_username=actor_username,
+        target_username=clean_target,
+        message=f"{clean_target} was removed from the room.",
+    )
+
+
+@app.get("/api/rooms/{code}/members")
+async def get_room_members(code: str, user: dict = Depends(get_current_user)):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+    room_doc = await RoomRepository(mongo_db).get_by_code(code)
+    if not room_doc:
+        raise HTTPException(status_code=404, detail="Room not found")
+    if not bool(room_doc.get("active", True)):
+        raise HTTPException(status_code=410, detail="Room session has ended")
+
+    is_admin_user = user.get("role") == "ROLE_ADMIN"
+    if not is_admin_user:
+        await ensure_room_membership_async(code, user["username"])
+
+    return await _build_room_snapshot(room_doc, mongo_db)
+
+
+@app.get("/api/rooms/{code}/map")
+async def get_room_map(code: str, user: dict = Depends(get_current_user)):
+    room_doc = await ensure_room_membership_async(code, user["username"])
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+    return await _build_room_snapshot(room_doc, mongo_db)
+
+
+@app.post("/api/rooms/{code}/location-sharing")
+async def set_room_location_sharing(
+    code: str,
+    req: RoomLocationSharingRequest,
+    user: dict = Depends(get_current_user),
+):
+    room_doc = await ensure_room_membership_async(code, user["username"])
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    membership_repo = RoomMembershipRepository(mongo_db)
+    updated_membership = await membership_repo.set_location_sharing(
+        room_code=room_doc["code"],
+        username=user["username"],
+        enabled=req.enabled,
+    )
+    if updated_membership is None and RoomRepository.is_creator(room_doc, user["mongoId"]):
+        await membership_repo.upsert_membership(
+            room_id=room_doc["_id"],
+            room_code=room_doc["code"],
+            user_id=user["mongoId"],
+            username=user["username"],
+        )
+        updated_membership = await membership_repo.set_location_sharing(
+            room_code=room_doc["code"],
+            username=user["username"],
+            enabled=req.enabled,
+        )
+
+    if req.enabled:
+        if req.latitude is not None or req.longitude is not None:
+            try:
+                approx_lat, approx_lng = _validate_and_round_coordinates(req.latitude, req.longitude)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            user_doc = await UserRepository(mongo_db).get_by_username(user["username"])
+            full_name = (user_doc.get("fullName") or user_doc.get("displayName")) if user_doc else None
+            loc_payload, _ = _store_room_approximate_location(
+                room_code=room_doc["code"],
+                username=user["username"],
+                full_name=full_name,
+                latitude=approx_lat,
+                longitude=approx_lng,
+            )
+            await room_manager.broadcast(
+                f"/topic/room/{room_doc['code']}/location", json.dumps(loc_payload)
+            )
+        snapshot = await _broadcast_room_state(
+            room_doc,
+            mongo_db,
+            event_type="ROOM_LOCATION_SHARING_ENABLED",
+            actor_username=user["username"],
+            target_username=user["username"],
+            message=f"{user['username']} enabled approximate location sharing.",
+        )
+    else:
+        _clear_user_room_location(room_doc["code"], user["username"])
+        await room_manager.broadcast(
+            f"/topic/room/{room_doc['code']}/location",
+            json.dumps(
+                {
+                    "username": user["username"],
+                    "roomCode": room_doc["code"],
+                    "enabled": False,
+                    "removed": True,
+                    "lastUpdated": format_iso_utc(utc_now()),
+                }
+            ),
+        )
+        snapshot = await _broadcast_room_state(
+            room_doc,
+            mongo_db,
+            event_type="ROOM_LOCATION_SHARING_DISABLED",
+            actor_username=user["username"],
+            target_username=user["username"],
+            message=f"{user['username']} disabled location sharing.",
+        )
+
+    return {
+        "roomCode": room_doc["code"],
+        "locationSharingEnabled": bool(req.enabled),
+        "members": snapshot["members"],
+        "locations": snapshot["locations"],
+        "statusCounts": snapshot["statusCounts"],
+    }
+
+
+@app.post("/api/rooms/{code}/location")
+async def update_room_location(
+    code: str,
+    req: RoomLocationUpdateRequest,
+    user: dict = Depends(get_current_user),
+):
+    room_doc = await ensure_room_membership_async(code, user["username"])
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    membership_repo = RoomMembershipRepository(mongo_db)
+    membership_doc = await membership_repo.get_membership(
+        room_code=room_doc["code"], username=user["username"]
+    )
+    if not membership_doc or not bool(membership_doc.get("locationSharingEnabled", False)):
+        raise HTTPException(
+            status_code=403,
+            detail="Location sharing is disabled for your membership in this room.",
+        )
+
+    try:
+        approx_lat, approx_lng = _validate_and_round_coordinates(req.latitude, req.longitude)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    user_doc = await UserRepository(mongo_db).get_by_username(user["username"])
+    full_name = (user_doc.get("fullName") or user_doc.get("displayName")) if user_doc else None
+    loc_payload, changed = _store_room_approximate_location(
+        room_code=room_doc["code"],
+        username=user["username"],
+        full_name=full_name,
+        latitude=approx_lat,
+        longitude=approx_lng,
+    )
+    await membership_repo.mark_activity(room_code=room_doc["code"], username=user["username"])
+    if changed:
+        await room_manager.broadcast(
+            f"/topic/room/{room_doc['code']}/location", json.dumps(loc_payload)
+        )
+        await _broadcast_room_state(
+            room_doc,
+            mongo_db,
+            event_type="ROOM_LOCATION_UPDATED",
+            actor_username=user["username"],
+            target_username=user["username"],
+            extra={"location": loc_payload},
+        )
+    return {"location": loc_payload}
+
+
+@app.post("/api/rooms/{code}/leave")
+async def leave_room(code: str, user: dict = Depends(get_current_user)):
+    room_doc = await ensure_room_membership_async(code, user["username"])
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    room_code = room_doc["code"]
+    _clear_user_room_location(room_code, user["username"])
+    membership_repo = RoomMembershipRepository(mongo_db)
+
+    if RoomRepository.is_creator(room_doc, user["mongoId"]):
+        await membership_repo.set_location_sharing(
+            room_code=room_code, username=user["username"], enabled=False
+        )
+        await membership_repo.set_connection_status(
+            room_code=room_code, username=user["username"], status="OFFLINE"
+        )
+    else:
+        await membership_repo.deactivate_membership(
+            room_code=room_code, username=user["username"]
+        )
+
+    room_manager.remove_member(room_code, user["username"])
+    await browser_control_plane.handle_user_disconnected(room_code, user["username"])
+    for active_conn in list(room_manager.connections.values()):
+        if active_conn.username == user["username"]:
+            for sid in [
+                k for k, v in active_conn.subscriptions.items()
+                if v.startswith(f"/topic/room/{room_code}/")
+            ]:
+                del active_conn.subscriptions[sid]
+            if active_conn.room_code == room_code:
+                active_conn.room_code = None
+
+    await room_manager.broadcast(
+        f"/topic/room/{room_code}/location",
+        json.dumps(
+            {
+                "username": user["username"],
+                "roomCode": room_code,
+                "enabled": False,
+                "removed": True,
+                "lastUpdated": format_iso_utc(utc_now()),
+            }
+        ),
+    )
+    snapshot = await _broadcast_room_state(
+        room_doc,
+        mongo_db,
+        event_type="ROOM_MEMBER_LEFT",
+        actor_username=user["username"],
+        target_username=user["username"],
+        message=f"{user['username']} left the room.",
+    )
+    return {
+        "roomCode": room_code,
+        "left": True,
+        "statusCounts": snapshot["statusCounts"],
+    }
+
+
+@app.delete("/api/rooms/{code}/members/{target_username}")
+async def remove_room_member(
+    code: str,
+    target_username: str,
+    user: dict = Depends(get_current_user),
+):
+    room_doc = await require_room_permission_manager_async(code, user)
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    snapshot = await _execute_remove_room_member(
+        room_doc,
+        mongo_db,
+        actor_username=user["username"],
+        actor_user_id=user["mongoId"],
+        target_username=target_username,
+    )
+    clean_target = target_username.strip()
+    return {
+        "removedUsername": clean_target,
+        "members": snapshot["members"],
+        "locations": snapshot["locations"],
+        "statusCounts": snapshot["statusCounts"],
+        "message": f"{clean_target} has been removed from the room.",
+    }
+
+
+@app.post("/api/rooms/{code}/members/{target_username}/permissions")
+async def update_room_member_permissions(
+    code: str,
+    target_username: str,
+    req: RoomPermissionUpdateRequest,
+    user: dict = Depends(get_current_user),
+):
+    room_doc = await require_room_permission_manager_async(code, user)
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    clean_target = target_username.strip()
+    creator_username = (room_doc.get("creator") or {}).get("username") or ""
+    if not clean_target or clean_target == creator_username or clean_target == user["username"]:
+        raise HTTPException(status_code=400, detail="Cannot change permissions for the room owner or yourself.")
+
+    norm_level = (req.permissionLevel or "").strip().upper()
+    if norm_level not in {PERMISSION_STANDARD, PERMISSION_FULL_ACCESS}:
+        raise HTTPException(status_code=400, detail="Invalid room permission level.")
+
+    membership_repo = RoomMembershipRepository(mongo_db)
+    target_user_doc = await UserRepository(mongo_db).get_by_username(clean_target)
+    if target_user_doc is None:
+        raise HTTPException(status_code=404, detail="Target user not found.")
+
+    updated_membership = await membership_repo.set_room_permission(
+        room_code=room_doc["code"],
+        target_username=clean_target,
+        permission_level=norm_level,
+        granted_by_id=user["mongoId"],
+        granted_by_username=user["username"],
+        can_manage_participants=bool(req.canManageParticipants) if norm_level == PERMISSION_FULL_ACCESS else False,
+    )
+    if updated_membership is None:
+        raise HTTPException(status_code=404, detail="User is not an active member of this room.")
+
+    has_full = norm_level == PERMISSION_FULL_ACCESS
+    await browser_control_plane.set_full_access_user(
+        room_doc["code"], creator_username, clean_target, has_full
+    )
+
+    event_type = "ROOM_FULL_ACCESS_GRANTED" if has_full else "ROOM_FULL_ACCESS_REVOKED"
+    summary_text = (
+        f"Full access granted to {clean_target} in room {room_doc['code']} by {user['username']}."
+        if has_full
+        else f"Full access removed from {clean_target} in room {room_doc['code']} by {user['username']}."
+    )
+    await PermissionAuditRepository(mongo_db).record_event(
+        event_type=event_type,
+        actor_username=user["username"],
+        actor_user_id=user["mongoId"],
+        target_user_id=target_user_doc["_id"],
+        target_username=clean_target,
+        room_code=room_doc["code"],
+        permission_level=norm_level,
+        summary=summary_text,
+    )
+
+    event_payload = {
+        "type": "ROOM_PERMISSION_UPDATED",
+        "roomCode": room_doc["code"],
+        "targetUsername": clean_target,
+        "permissionLevel": norm_level,
+        "hasFullAccess": has_full,
+        "canManageParticipants": bool(updated_membership.get("canManageParticipants", False)),
+        "grantedBy": user["username"],
+        "message": (
+            "Full access has been granted."
+            if has_full
+            else "Full access has been removed."
+        ),
+    }
+    await room_manager.broadcast(
+        f"/topic/room/{room_doc['code']}/permissions", json.dumps(event_payload)
+    )
+    snapshot = await _broadcast_room_state(
+        room_doc,
+        mongo_db,
+        event_type="ROOM_PERMISSION_UPDATED",
+        actor_username=user["username"],
+        target_username=clean_target,
+        message=event_payload["message"],
+        extra={
+            "permissionLevel": norm_level,
+            "hasFullAccess": has_full,
+        },
+    )
+    return {
+        "member": RoomMembershipRepository.serialize_membership(updated_membership),
+        "members": snapshot["members"],
+        "statusCounts": snapshot["statusCounts"],
+        "message": event_payload["message"],
+    }
+
+
+@app.get("/api/rooms/{code}/analytics")
+async def get_analytics(code: str, user: dict = Depends(get_current_user)):
+    mongo_db = get_mongo_database()
+    room_doc = await ensure_room_membership_async(code, user["username"])
+
+    playback = room_doc.get("playbackState") or {}
+    playing = bool(playback.get("playing", False))
+
+    video_title = "No Active Video"
+    current_video_ref = None
+    if room_doc.get("currentVideoId") is not None and mongo_db is not None:
+        vdoc = await VideoRepository(mongo_db).get_by_id(room_doc["currentVideoId"])
+        if vdoc:
+            video_title = vdoc.get("title") or video_title
+            current_video_ref = str(vdoc["_id"])
+    elif room_doc.get("currentVideoLegacyId") is not None:
+        with db_session() as db:
+            legacy_vid = db.query(models.Video).filter_by(id=int(room_doc["currentVideoLegacyId"])).first()
+            if legacy_vid:
+                video_title = legacy_vid.title or video_title
+                current_video_ref = legacy_vid.id
+
+    active_viewers = len(room_manager.get_members(code))
+    peak_users = room_manager.peak_users.get(code, 0)
+    avg_latency = room_manager.get_avg_latency(code)
+
+    playback_status = "PLAYING" if playing else "PAUSED"
+    if not current_video_ref:
+        playback_status = "IDLE"
+
+    return {
+        "activeViewers": active_viewers,
+        "peakUsers": peak_users,
+        "averageLatency": avg_latency,
+        "playbackStatus": playback_status,
+        "currentVideoTitle": video_title,
+    }
+
+
+@app.post("/api/rooms/{code}/change-video/{video_id}")
+async def change_room_video(code: str, video_id: str, user: dict = Depends(get_current_user)):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    await require_room_controller_async(code, user)
+    room_repo = RoomRepository(mongo_db)
+
+    source = None
+    drive_file_id = None
+    content_type = None
+
+    if ObjectId.is_valid(video_id):
+        vdoc = await VideoRepository(mongo_db).get_by_id(video_id)
+        if not vdoc:
+            raise HTTPException(status_code=404, detail="Video not found")
+        updated_room = await room_repo.set_current_video_and_reset_playback(
+            code,
+            video_id=video_id,
+            updated_by_id=user["mongoId"],
+        )
+        source = vdoc.get("source")
+        drive_file_id = vdoc.get("driveFileId")
+        content_type = vdoc.get("contentType")
+    else:
+        if not video_id.lstrip("-").isdigit():
+            raise HTTPException(status_code=404, detail="Video not found")
+        legacy_vid_id = int(video_id)
+        with db_session() as db:
+            video = db.query(models.Video).filter_by(id=legacy_vid_id).first()
+            if not video:
+                raise HTTPException(status_code=404, detail="Video not found")
+            source = video.source
+            drive_file_id = video.drive_file_id
+            content_type = video.content_type
+
+        updated_room = await room_repo.set_current_video_and_reset_playback(
+            code,
+            legacy_video_id=legacy_vid_id,
+            updated_by_id=user["mongoId"],
+        )
+
+    serialized_room = await serialize_room_async(
+        updated_room,
+        mongo_db,
+        viewer_username=user["username"],
+        viewer_user_id=user["mongoId"],
+    )
+
+    # Reset viewer pre-buffer gate for this room and update runtime playback metadata
+    viewer_ready_db[code] = {}
+    room_playback_runtime[code] = {
+        "currentTime": 0.0,
+        "playing": False,
+        "playbackRate": 1.0,
+        "provider": "google_drive" if source == "drive" else source,
+        "fileId": drive_file_id,
+        "updatedAtMs": int(time.time() * 1000),
+        "controllerUsername": user["username"],
+    }
+
+    await room_manager.broadcast(
+        f"/topic/room/{code}/sync",
+        json.dumps(
+            {
+                "action": "VIDEO_SELECTED",
+                "type": "VIDEO_SELECTED",
+                "roomCode": code,
+                "video": serialized_room.get("currentVideo"),
+                "provider": "google_drive" if source == "drive" else source,
+                "fileId": drive_file_id,
+                "currentTime": 0.0,
+                "playing": False,
+                "playbackRate": 1.0,
+                "controllerUsername": user["username"],
+                "serverTimestamp": int(time.time() * 1000),
+            }
+        ),
+    )
+
+    return serialized_room
+
+
+@app.delete("/api/rooms/{code}")
+async def end_room_session(code: str, user: dict = Depends(get_current_user)):
+    await require_room_creator_async(code, user)
+    await _get_room_repo().set_active(code, False)
+    _clear_all_room_locations(code)
+    room_playback_runtime.pop(code, None)
+    mongo_db = get_mongo_database()
+    if mongo_db is not None:
+        await RoomMembershipRepository(mongo_db).clear_room_ephemeral_state(code)
+        await PlaybackSessionRepository(mongo_db).release_room_sessions(code)
+    await room_manager.broadcast(
+        f"/topic/room/{code}/events",
+        json.dumps(
+            {
+                "type": "ROOM_ENDED",
+                "roomCode": code,
+                "actorUsername": user["username"],
+                "message": "Room session ended by the host.",
+                "timestamp": format_iso_utc(utc_now()),
+            }
+        ),
+    )
+    await browser_control_plane.close_room(code)
+    return "Session ended successfully"
+
+
+@app.put("/api/rooms/{code}/password")
+async def update_room_password(
+    code: str,
+    req: Optional[JoinRoomRequest] = Body(default=None),
+    user: dict = Depends(get_current_user),
+):
+    await require_room_creator_async(code, user)
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    raw_password = req.password if req is not None else None
+    has_password = raw_password is not None and raw_password != ""
+    password_hash = hash_password(raw_password) if has_password else None
+
+    updated_room = await RoomRepository(mongo_db).update_password(
+        code,
+        is_password_protected=has_password,
+        password_hash=password_hash,
+    )
+    if not updated_room:
+        raise HTTPException(status_code=404, detail="Room not found")
+    return await serialize_room_async(updated_room, mongo_db)
+
+
+@app.delete("/api/rooms/{code}/password")
+async def remove_room_password(code: str, user: dict = Depends(get_current_user)):
+    await require_room_creator_async(code, user)
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    updated_room = await RoomRepository(mongo_db).update_password(
+        code,
+        is_password_protected=False,
+        password_hash=None,
+    )
+    if not updated_room:
+        raise HTTPException(status_code=404, detail="Room not found")
+    return await serialize_room_async(updated_room, mongo_db)
+
+
+@app.get("/api/rooms/{code}/chat-history")
+async def get_chat_history(code: str, user: dict = Depends(get_current_user)):
+    await ensure_room_membership_async(code, user["username"])
+    with db_session() as db:
+        history = db.query(models.ChatMessage).filter_by(room_code=code).order_by(models.ChatMessage.id.asc()).all()
+        return [
+            {
+                "id": msg.id,
+                "sender": msg.sender,
+                "content": msg.content,
+                "type": msg.type,
+                "timestamp": msg.timestamp
+            }
+            for msg in history
+        ]
+
+
+# ─────────────────────────────────────────────
+# Google Drive Official OAuth 2.0, API v3 & Range Playback Integration
+# ─────────────────────────────────────────────
+
+
+class DriveConnectRequest(BaseModel):
+    redirectPath: Optional[str] = "/profile"
+
+
+class DriveResolveFolderRequest(BaseModel):
+    folderUrl: str
+    preferPublic: bool = False
+
+
+class DrivePlaybackCreateRequest(BaseModel):
+    fileId: Optional[str] = None
+    roomCode: Optional[str] = None
+    sourceUrl: Optional[str] = None
+    fileName: Optional[str] = None
+    preferPublic: bool = False
+
+
+class RoomSelectDriveVideoRequest(BaseModel):
+    fileId: str
+    preferPublic: bool = False
+
+
+class DriveFolder(BaseModel):
+    folderUrl: str
+
+
+def _safe_frontend_redirect_path(raw_path: Optional[str], default: str = "/profile") -> str:
+    candidate = (raw_path or "").strip()
+    if (
+        not candidate
+        or not candidate.startswith("/")
+        or candidate.startswith("//")
+        or "\\" in candidate
+        or "://" in candidate
+        or "\n" in candidate
+        or "\r" in candidate
+    ):
+        return default
+    return candidate
+
+
+def _primary_frontend_origin() -> str:
+    env_url = (os.getenv("FRONTEND_URL") or "").split(",")[0].strip().rstrip("/")
+    if env_url.startswith("http"):
+        return env_url
+    for origin in ALLOWED_ORIGINS:
+        if origin.startswith("http"):
+            return origin.rstrip("/")
+    return "http://127.0.0.1:5173"
+
+
+def _translate_drive_exception(exc: Exception) -> HTTPException:
+    if isinstance(exc, DriveValidationError):
+        return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, DriveAuthorizationError):
+        return HTTPException(
+            status_code=401,
+            detail=str(exc),
+            headers={"X-Drive-Auth-Required": "true"},
+        )
+    if isinstance(exc, DriveAccessDeniedError):
+        return HTTPException(status_code=403, detail=str(exc))
+    if isinstance(exc, DriveNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, DriveRateLimitError):
+        return HTTPException(status_code=429, detail=str(exc))
+    if isinstance(exc, DriveConfigurationError):
+        return HTTPException(status_code=503, detail=str(exc))
+    if isinstance(exc, DriveUpstreamError):
+        return HTTPException(status_code=502, detail=str(exc))
+    return HTTPException(status_code=500, detail="Google Drive request failed.")
+
+
+async def _resolve_drive_credentials_for_user(
+    mongo_db,
+    user_id: str,
+    *,
+    prefer_public: bool = False,
+) -> tuple[Optional[str], Optional[str], str]:
+    cfg = get_drive_oauth_config()
+    if prefer_public:
+        return None, cfg.api_key, "public_api"
+
+    conn_repo = GoogleDriveConnectionRepository(mongo_db)
+    conn_doc = await conn_repo.get_by_user_id(user_id)
+    if conn_doc and (conn_doc.get("connectionStatus") or "").upper() == "CONNECTED":
+        access_token, _ = await get_valid_user_drive_access_token(
+            user_id=user_id,
+            connection_repo=conn_repo,
+        )
+        return access_token, cfg.api_key, "oauth"
+
+    return None, cfg.api_key, "public_api"
+
+
+def _validate_direct_adaptive_url(raw_url: str) -> str:
+    clean = (raw_url or "").strip()
+    parsed = urllib.parse.urlparse(clean)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in {"https", "http"} or not host:
+        raise DriveValidationError("Invalid stream URL.")
+    if host in {"localhost", "127.0.0.1", "::1", "0.0.0.0", "169.254.169.254"}:
+        raise DriveValidationError("Local or internal stream URLs are not permitted.")
+    if parsed.scheme == "http":
+        raise DriveValidationError("Direct external stream URLs must use HTTPS.")
+    return clean
+
+
+@app.post("/api/integrations/google-drive/connect")
+async def connect_google_drive(
+    request: Request,
+    req: Optional[DriveConnectRequest] = Body(default=None),
+    user: dict = Depends(get_current_user),
+):
+    safe_redirect = _safe_frontend_redirect_path(req.redirectPath if req else "/profile")
+    fallback_cb = f"{str(request.base_url).rstrip('/')}/api/integrations/google-drive/callback"
+    try:
+        oauth_payload = build_google_drive_oauth_url(
+            user_id=user["mongoId"],
+            username=user["username"],
+            redirect_path=safe_redirect,
+            callback_url_fallback=fallback_cb,
+        )
+        return oauth_payload
+    except Exception as exc:
+        raise _translate_drive_exception(exc) from exc
+
+
+@app.get("/api/integrations/google-drive/callback")
+async def google_drive_oauth_callback(
+    request: Request,
+    code: Optional[str] = Query(default=None),
+    state: Optional[str] = Query(default=None),
+    error: Optional[str] = Query(default=None),
+    mode: Optional[str] = Query(default=None),
+):
+    frontend_origin = _primary_frontend_origin()
+    if error:
+        safe_err = urllib.parse.quote(error.strip()[:64])
+        if mode == "json":
+            raise HTTPException(status_code=400, detail=f"Google Drive authorization failed ({error}).")
+        return RedirectResponse(url=f"{frontend_origin}/profile?drive=error&reason={safe_err}", status_code=302)
+
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    try:
+        state_record = consume_google_drive_oauth_state(state or "")
+        exchanged = await exchange_drive_oauth_code(code=code or "", state_record=state_record)
+        conn_repo = GoogleDriveConnectionRepository(mongo_db)
+        existing = await conn_repo.get_by_user_id(exchanged["userId"])
+        encrypted_refresh = exchanged.get("encryptedRefreshToken") or (
+            existing.get("encryptedRefreshToken") if existing else None
+        )
+        if not encrypted_refresh:
+            raise DriveAuthorizationError(
+                "Google did not issue a refresh token. Please reconnect and approve offline Drive access."
+            )
+
+        saved_doc = await conn_repo.upsert_connection(
+            user_id=exchanged["userId"],
+            username=exchanged["username"],
+            google_account_email=exchanged["googleAccountEmail"],
+            encrypted_refresh_token=encrypted_refresh,
+            granted_scopes=exchanged["grantedScopes"],
+            connection_status="CONNECTED",
+        )
+        serialized = GoogleDriveConnectionRepository.serialize_connection(saved_doc)
+        if mode == "json":
+            return {"connected": True, "connection": serialized}
+
+        safe_path = _safe_frontend_redirect_path(exchanged.get("redirectPath"), "/profile")
+        sep = "&" if "?" in safe_path else "?"
+        return RedirectResponse(url=f"{frontend_origin}{safe_path}{sep}drive=connected", status_code=302)
+    except Exception as exc:
+        if mode == "json":
+            raise _translate_drive_exception(exc) from exc
+        return RedirectResponse(url=f"{frontend_origin}/profile?drive=error", status_code=302)
+
+
+class DriveGisTokenRequest(BaseModel):
+    accessToken: str
+    expiresIn: Optional[int] = None
+
+
+@app.get("/api/integrations/google-drive/status")
+async def get_google_drive_status(user: dict = Depends(get_current_user)):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    cfg = get_drive_oauth_config()
+    doc = await GoogleDriveConnectionRepository(mongo_db).get_by_user_id(user["mongoId"])
+    serialized = GoogleDriveConnectionRepository.serialize_connection(doc)
+    return {
+        "configured": {
+            "oauth": bool(cfg.client_id and cfg.client_secret),
+            "gisClient": bool(cfg.client_id),
+            "publicApi": bool(cfg.api_key),
+        },
+        "connected": bool(serialized and serialized.get("connected")),
+        "connection": serialized,
+    }
+
+
+@app.post("/api/integrations/google-drive/gis-token")
+async def complete_google_drive_gis_token(
+    req: DriveGisTokenRequest,
+    user: dict = Depends(get_current_user),
+):
+    """Store an encrypted short-lived Drive OAuth token obtained via Google Identity Services account chooser."""
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    try:
+        verified = await verify_and_encrypt_gis_drive_token(
+            access_token=req.accessToken,
+            expires_in=req.expiresIn,
+            user_id=user["mongoId"],
+        )
+        saved_doc = await GoogleDriveConnectionRepository(mongo_db).upsert_connection(
+            user_id=user["mongoId"],
+            username=user["username"],
+            google_account_email=verified["googleAccountEmail"],
+            encrypted_refresh_token=None,
+            encrypted_session_token=verified["encryptedSessionToken"],
+            auth_mode="gis_token",
+            session_expires_at=verified["expiresAt"],
+            granted_scopes=verified["grantedScopes"],
+            connection_status="CONNECTED",
+        )
+        return {
+            "connected": True,
+            "connection": GoogleDriveConnectionRepository.serialize_connection(saved_doc),
+        }
+    except Exception as exc:
+        raise _translate_drive_exception(exc) from exc
+
+
+@app.post("/api/integrations/google-drive/disconnect")
+async def disconnect_google_drive(user: dict = Depends(get_current_user)):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    conn_repo = GoogleDriveConnectionRepository(mongo_db)
+    updated = await revoke_google_drive_connection(user_id=user["mongoId"], connection_repo=conn_repo)
+    return {
+        "disconnected": True,
+        "connection": GoogleDriveConnectionRepository.serialize_connection(updated),
+    }
+
+
+@app.post("/api/google-drive/folders/resolve")
+async def resolve_google_drive_folder(
+    req: DriveResolveFolderRequest,
+    user: dict = Depends(get_current_user),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    try:
+        folder_id, resource_key = parse_drive_folder_input(req.folderUrl)
+        access_token, api_key, _ = await _resolve_drive_credentials_for_user(
+            mongo_db, user["mongoId"], prefer_public=req.preferPublic
+        )
+        result = await list_drive_folder_videos(
+            folder_id=folder_id,
+            user_rate_key=user["mongoId"],
+            access_token=access_token,
+            api_key=api_key,
+            resource_key=resource_key,
+        )
+        result["resourceKey"] = resource_key
+        return result
+    except Exception as exc:
+        raise _translate_drive_exception(exc) from exc
+
+
+@app.get("/api/google-drive/folders/{folder_id}/files")
+async def list_google_drive_folder_files(
+    folder_id: str,
+    search: Optional[str] = Query(default=None),
+    sortBy: str = Query(default="name"),
+    sortDir: str = Query(default="asc"),
+    pageToken: Optional[str] = Query(default=None),
+    pageSize: int = Query(default=50),
+    resourceKey: Optional[str] = Query(default=None),
+    preferPublic: bool = Query(default=False),
+    user: dict = Depends(get_current_user),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    try:
+        access_token, api_key, _ = await _resolve_drive_credentials_for_user(
+            mongo_db, user["mongoId"], prefer_public=preferPublic
+        )
+        return await list_drive_folder_videos(
+            folder_id=folder_id,
+            user_rate_key=user["mongoId"],
+            access_token=access_token,
+            api_key=api_key,
+            resource_key=resourceKey,
+            search=search,
+            sort_by=sortBy,
+            sort_dir=sortDir,
+            page_token=pageToken,
+            page_size=pageSize,
+        )
+    except Exception as exc:
+        raise _translate_drive_exception(exc) from exc
+
+
+@app.get("/api/google-drive/files/{file_id}")
+async def get_google_drive_file_metadata(
+    file_id: str,
+    refresh: bool = Query(default=False),
+    preferPublic: bool = Query(default=False),
+    user: dict = Depends(get_current_user),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    try:
+        clean_id = validate_drive_file_id(file_id)
+        cache_repo = GoogleDriveFileCacheRepository(mongo_db)
+        if not refresh:
+            cached = await cache_repo.get_fresh_file(file_id=clean_id, owner_user_id=user["mongoId"])
+            if cached is not None:
+                return GoogleDriveFileCacheRepository.serialize_file(cached)
+
+        access_token, api_key, _ = await _resolve_drive_credentials_for_user(
+            mongo_db, user["mongoId"], prefer_public=preferPublic
+        )
+        probed = await probe_drive_file_playback(
+            file_id=clean_id,
+            user_rate_key=user["mongoId"],
+            access_token=access_token,
+            api_key=api_key,
+        )
+        await cache_repo.upsert_file_metadata(
+            file_id=clean_id,
+            owner_user_id=user["mongoId"],
+            file_name=probed["fileName"],
+            mime_type=probed["mimeType"],
+            file_size=probed["fileSize"],
+            modified_time_raw=probed.get("modifiedTime"),
+            thumbnail=probed.get("thumbnail"),
+            parent_folder_id=probed.get("parentFolderId"),
+            duration_millis=probed.get("durationMillis"),
+            width=probed.get("width"),
+            height=probed.get("height"),
+            resolution=probed.get("resolution"),
+            playable_in_html5=probed["playableInHtml5"],
+            is_adaptive_manifest=probed["isAdaptiveManifest"],
+            supports_range=probed["supportsRange"],
+            is_public_access=probed["isPublicAccess"],
+            playback_recommendation=probed["playbackMethod"],
+            compatibility_note=probed.get("compatibilityNote"),
+        )
+        return probed
+    except Exception as exc:
+        raise _translate_drive_exception(exc) from exc
+
+
+@app.post("/api/google-drive/playback/create")
+async def create_google_drive_playback_session(
+    req: DrivePlaybackCreateRequest,
+    request: Request,
+    response: Response,
+    user: dict = Depends(get_current_user),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    room_code_norm: Optional[str] = None
+    if req.roomCode:
+        room_doc = await ensure_room_membership_async(req.roomCode.strip().upper(), user["username"])
+        room_code_norm = room_doc["code"]
+
+    pb_repo = PlaybackSessionRepository(mongo_db)
+    session_id = f"pb_{secrets.token_urlsafe(24)}"
+    ttl_seconds = 14400  # 4 hours
+
+    try:
+        if req.sourceUrl:
+            direct_url = _validate_direct_adaptive_url(req.sourceUrl)
+            lower_u = direct_url.lower().split("?", 1)[0]
+            if lower_u.endswith(".m3u8"):
+                pb_method = "adaptive_hls"
+                manifest_type = "hls"
+                is_adaptive = True
+                mime_type = "application/vnd.apple.mpegurl"
+            elif lower_u.endswith(".mpd"):
+                pb_method = "adaptive_dash"
+                manifest_type = "dash"
+                is_adaptive = True
+                mime_type = "application/dash+xml"
+            else:
+                pb_method = "direct_authorized_media"
+                manifest_type = None
+                is_adaptive = False
+                mime_type = "video/mp4"
+
+            created_doc = await pb_repo.create_session(
+                session_id=session_id,
+                owner_user_id=user["mongoId"],
+                owner_username=user["username"],
+                room_code=room_code_norm,
+                provider="google_drive" if req.fileId else ("adaptive_hls" if manifest_type == "hls" else "direct_url"),
+                file_id=req.fileId,
+                file_name=(req.fileName or direct_url.rsplit("/", 1)[-1] or "Remote Video")[:200],
+                mime_type=mime_type,
+                playback_method=pb_method,
+                connection_mode="direct",
+                is_public_access=True,
+                supports_range=True,
+                has_adaptive_manifest=is_adaptive,
+                adaptive_manifest_type=manifest_type,
+                direct_media_url=direct_url,
+                ttl_seconds=ttl_seconds,
+            )
+            payload = PlaybackSessionRepository.serialize_session(created_doc)
+            payload["streamUrl"] = direct_url
+            payload["manifestUrl"] = direct_url if is_adaptive else None
+            return payload
+
+        if not req.fileId:
+            raise DriveValidationError("Please provide a Google Drive fileId or valid direct media URL.")
+
+        clean_file_id = validate_drive_file_id(req.fileId)
+        access_token, api_key, conn_mode = await _resolve_drive_credentials_for_user(
+            mongo_db, user["mongoId"], prefer_public=req.preferPublic
+        )
+        probed = await probe_drive_file_playback(
+            file_id=clean_file_id,
+            user_rate_key=user["mongoId"],
+            access_token=access_token,
+            api_key=api_key,
+        )
+
+        # Cache metadata safely
+        await GoogleDriveFileCacheRepository(mongo_db).upsert_file_metadata(
+            file_id=clean_file_id,
+            owner_user_id=user["mongoId"],
+            file_name=probed["fileName"],
+            mime_type=probed["mimeType"],
+            file_size=probed["fileSize"],
+            modified_time_raw=probed.get("modifiedTime"),
+            thumbnail=probed.get("thumbnail"),
+            parent_folder_id=probed.get("parentFolderId"),
+            duration_millis=probed.get("durationMillis"),
+            width=probed.get("width"),
+            height=probed.get("height"),
+            resolution=probed.get("resolution"),
+            playable_in_html5=probed["playableInHtml5"],
+            is_adaptive_manifest=probed["isAdaptiveManifest"],
+            supports_range=probed["supportsRange"],
+            is_public_access=probed["isPublicAccess"],
+            playback_recommendation=probed["playbackMethod"],
+            compatibility_note=probed.get("compatibilityNote"),
+        )
+
+        qualities = list(probed.get("qualities") or [])
+        if probed.get("isAdaptiveManifest") and probed.get("adaptiveManifestType") == "hls":
+            manifest_txt, _ = await fetch_drive_small_text(
+                file_id=clean_file_id,
+                access_token=access_token,
+                api_key=api_key,
+            )
+            parsed_variants = parse_hls_master_variants(manifest_txt)
+            if parsed_variants:
+                qualities = parsed_variants
+
+        created_doc = await pb_repo.create_session(
+            session_id=session_id,
+            owner_user_id=user["mongoId"],
+            owner_username=user["username"],
+            room_code=room_code_norm,
+            provider="google_drive",
+            file_id=clean_file_id,
+            file_name=probed["fileName"],
+            mime_type=probed["mimeType"],
+            file_size=probed["fileSize"],
+            duration_seconds=probed["durationSeconds"],
+            resolution=probed.get("resolution"),
+            playback_method=probed["playbackMethod"],
+            connection_mode=probed.get("connectionMode") or conn_mode,
+            is_public_access=probed["isPublicAccess"],
+            supports_range=probed["supportsRange"],
+            has_adaptive_manifest=probed["isAdaptiveManifest"],
+            adaptive_manifest_type=probed.get("adaptiveManifestType"),
+            qualities=qualities,
+            preview_url=probed.get("previewUrl"),
+            compatibility_warning=probed.get("compatibilityNote"),
+            ttl_seconds=ttl_seconds,
+        )
+
+        # Bind signed HttpOnly cookie so HTML5 <video> streams without JWT or OAuth tokens in URLs
+        expires_epoch = int(time.time()) + ttl_seconds
+        cookie_token = sign_playback_cookie_token(
+            session_id=session_id,
+            user_id=user["mongoId"],
+            expires_epoch=expires_epoch,
+        )
+        is_https = (
+            request.url.scheme == "https"
+            or (request.headers.get("x-forwarded-proto") or "").lower() == "https"
+        )
+        response.set_cookie(
+            key=f"movbee_pb_{session_id}",
+            value=cookie_token,
+            max_age=ttl_seconds,
+            httponly=True,
+            secure=is_https,
+            samesite="none" if is_https else "lax",
+            path="/api/google-drive/playback",
+        )
+
+        payload = PlaybackSessionRepository.serialize_session(created_doc)
+        payload["streamUrl"] = f"/api/google-drive/playback/{session_id}/stream"
+        payload["manifestUrl"] = (
+            f"/api/google-drive/playback/{session_id}/manifest"
+            if probed["isAdaptiveManifest"]
+            else None
+        )
+        payload["streamGrant"] = sign_playback_stream_grant(
+            session_id=session_id,
+            owner_user_id=user["mongoId"],
+            expires_epoch=expires_epoch,
+        )
+        payload["thumbnail"] = probed.get("thumbnail")
+        payload["playableInHtml5"] = probed["playableInHtml5"]
+        return payload
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _translate_drive_exception(exc) from exc
+
+
+async def _authorize_playback_session_request(
+    session_id: str,
+    request: Request,
+    authorization: Optional[str],
+    mongo_db,
+) -> dict:
+    pb_repo = PlaybackSessionRepository(mongo_db)
+    session_doc = await pb_repo.get_by_session_id(session_id)
+    if not session_doc:
+        raise HTTPException(status_code=404, detail="Playback session not found.")
+
+    eff_status = PlaybackSessionRepository._effective_status(session_doc)
+    if eff_status == "EXPIRED":
+        raise HTTPException(status_code=410, detail="Playback session expired. Please retry playback.")
+    if eff_status != "ACTIVE":
+        raise HTTPException(status_code=410, detail="Playback session has been released.")
+
+    caller_user_id: Optional[str] = None
+    caller_username: Optional[str] = None
+
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization[len("Bearer "):].strip()
+        try:
+            uname = verify_jwt(token)
+            udoc = await _get_user_repo().get_by_username(uname)
+            if udoc and bool(udoc.get("active", True)):
+                caller_user_id = str(udoc["_id"])
+                caller_username = udoc["username"]
+        except Exception as exc:
+            raise HTTPException(status_code=401, detail="Invalid or expired authentication token.") from exc
+
+    if caller_user_id is None:
+        cookie_val = request.cookies.get(f"movbee_pb_{session_id}")
+        verified_uid = verify_playback_cookie_token(cookie_val, expected_session_id=session_id)
+        if verified_uid:
+            udoc = await UserRepository(mongo_db).get_by_id(verified_uid)
+            if udoc and bool(udoc.get("active", True)):
+                caller_user_id = str(udoc["_id"])
+                caller_username = udoc["username"]
+
+    owner_id = str(session_doc.get("ownerUserId") or "")
+    if caller_user_id is None and owner_id:
+        pb_grant = request.query_params.get("pb")
+        if verify_playback_stream_grant(
+            pb_grant,
+            expected_session_id=session_id,
+            expected_owner_user_id=owner_id,
+        ):
+            udoc = await UserRepository(mongo_db).get_by_id(owner_id)
+            if udoc and bool(udoc.get("active", True)):
+                caller_user_id = str(udoc["_id"])
+                caller_username = udoc["username"]
+
+    if caller_user_id is None or caller_username is None:
+        raise HTTPException(status_code=401, detail="Unauthorized: authentication required for playback stream.")
+
+    if caller_user_id != owner_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Playback session belongs to another user. Request your own authorized playback session.",
+        )
+
+    if session_doc.get("roomCode"):
+        await ensure_room_membership_async(session_doc["roomCode"], caller_username)
+
+    return session_doc
+
+
+@app.get("/api/google-drive/playback/{session_id}/manifest")
+async def get_google_drive_playback_manifest(
+    session_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    session_doc = await _authorize_playback_session_request(session_id, request, authorization, mongo_db)
+    if not bool(session_doc.get("hasAdaptiveManifest", False)):
+        raise HTTPException(
+            status_code=400,
+            detail="Adaptive manifest is only available for genuine HLS/DASH media sources.",
+        )
+
+    file_id = session_doc.get("fileId")
+    if not file_id:
+        raise HTTPException(status_code=404, detail="Manifest file not found.")
+
+    try:
+        access_token, api_key, _ = await _resolve_drive_credentials_for_user(
+            mongo_db,
+            str(session_doc["ownerUserId"]),
+            prefer_public=(session_doc.get("connectionMode") in {"public_api", "public_web"}),
+        )
+        manifest_text, _ = await fetch_drive_small_text(
+            file_id=file_id,
+            access_token=access_token,
+            api_key=api_key,
+        )
+        media_type = (
+            "application/dash+xml"
+            if session_doc.get("adaptiveManifestType") == "dash"
+            else "application/vnd.apple.mpegurl"
+        )
+        return Response(
+            content=manifest_text,
+            media_type=media_type,
+            headers={"Cache-Control": "no-store, private"},
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _translate_drive_exception(exc) from exc
+
+
+@app.get("/api/google-drive/playback/{session_id}/stream")
+async def stream_google_drive_playback_session(
+    session_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    session_doc = await _authorize_playback_session_request(session_id, request, authorization, mongo_db)
+    file_id = session_doc.get("fileId")
+    if not file_id:
+        raise HTTPException(status_code=404, detail="Media source file not found.")
+
+    range_header = request.headers.get("range")
+    total_size = int(session_doc.get("fileSize") or 0)
+    forwarded_range: Optional[str] = None
+    if range_header:
+        try:
+            start, end = parse_and_validate_http_range(range_header, total_size)
+            forwarded_range = f"bytes={start}-{end}"
+        except DriveValidationError as exc:
+            headers = {"Content-Range": f"bytes */{total_size}"} if total_size > 0 else {}
+            raise HTTPException(status_code=416, detail=str(exc), headers=headers) from exc
+
+    try:
+        access_token, api_key, _ = await _resolve_drive_credentials_for_user(
+            mongo_db,
+            str(session_doc["ownerUserId"]),
+            prefer_public=(session_doc.get("connectionMode") in {"public_api", "public_web"}),
+        )
+        status_code, out_headers, byte_iter = await stream_drive_file_range(
+            file_id=file_id,
+            access_token=access_token,
+            api_key=api_key,
+            range_header=forwarded_range,
+        )
+        return StreamingResponse(byte_iter, status_code=status_code, headers=out_headers)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _translate_drive_exception(exc) from exc
+
+
+@app.delete("/api/google-drive/playback/{session_id}")
+async def release_google_drive_playback_session(
+    session_id: str,
+    response: Response,
+    user: dict = Depends(get_current_user),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    pb_repo = PlaybackSessionRepository(mongo_db)
+    session_doc = await pb_repo.get_by_session_id(session_id)
+    if not session_doc:
+        raise HTTPException(status_code=404, detail="Playback session not found.")
+
+    owner_id = str(session_doc.get("ownerUserId") or "")
+    if owner_id != user["mongoId"]:
+        if session_doc.get("roomCode"):
+            await require_room_controller_async(session_doc["roomCode"], user)
+        else:
+            raise HTTPException(status_code=403, detail="Not authorized to release this playback session.")
+
+    updated = await pb_repo.mark_status(session_id, "RELEASED")
+    response.delete_cookie(f"movbee_pb_{session_id}", path="/api/google-drive/playback")
+    return {"released": True, "session": PlaybackSessionRepository.serialize_session(updated)}
+
+
+@app.post("/api/rooms/{code}/drive-video")
+async def select_room_drive_video(
+    code: str,
+    req: RoomSelectDriveVideoRequest,
+    user: dict = Depends(get_current_user),
+):
+    """Validate and select a Google Drive video directly into an active Movbee watchroom."""
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    await require_room_controller_async(code, user)
+    try:
+        clean_file_id = validate_drive_file_id(req.fileId)
+        access_token, api_key, _ = await _resolve_drive_credentials_for_user(
+            mongo_db, user["mongoId"], prefer_public=req.preferPublic
+        )
+        probed = await probe_drive_file_playback(
+            file_id=clean_file_id,
+            user_rate_key=user["mongoId"],
+            access_token=access_token,
+            api_key=api_key,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _translate_drive_exception(exc) from exc
+
+    # Ensure cache has latest metadata
+    await GoogleDriveFileCacheRepository(mongo_db).upsert_file_metadata(
+        file_id=clean_file_id,
+        owner_user_id=user["mongoId"],
+        file_name=probed["fileName"],
+        mime_type=probed["mimeType"],
+        file_size=probed["fileSize"],
+        modified_time_raw=probed.get("modifiedTime"),
+        thumbnail=probed.get("thumbnail"),
+        parent_folder_id=probed.get("parentFolderId"),
+        duration_millis=probed.get("durationMillis"),
+        width=probed.get("width"),
+        height=probed.get("height"),
+        resolution=probed.get("resolution"),
+        playable_in_html5=probed["playableInHtml5"],
+        is_adaptive_manifest=probed["isAdaptiveManifest"],
+        supports_range=probed["supportsRange"],
+        is_public_access=probed["isPublicAccess"],
+        playback_recommendation=probed["playbackMethod"],
+        compatibility_note=probed.get("compatibilityNote"),
+    )
+
+    video_repo = VideoRepository(mongo_db)
+    existing_docs = await video_repo.list_by_source("drive")
+    vdoc = next((d for d in existing_docs if d.get("driveFileId") == clean_file_id), None)
+    if vdoc is None:
+        vdoc = await video_repo.create_video(
+            title=probed["fileName"],
+            source="drive",
+            description="Streamed securely from Google Drive",
+            drive_file_id=clean_file_id,
+            file_size=probed["fileSize"],
+            duration=float(probed.get("durationSeconds") or 0.0),
+            content_type=probed["mimeType"],
+            resolution=probed.get("resolution"),
+        )
+
+    updated_room = await RoomRepository(mongo_db).set_current_video_and_reset_playback(
+        code,
+        video_id=vdoc["_id"],
+        updated_by_id=user["mongoId"],
+    )
+    serialized_room = await serialize_room_async(
+        updated_room,
+        mongo_db,
+        viewer_username=user["username"],
+        viewer_user_id=user["mongoId"],
+    )
+
+    viewer_ready_db[code] = {}
+    room_playback_runtime[code] = {
+        "currentTime": 0.0,
+        "playing": False,
+        "playbackRate": 1.0,
+        "provider": "google_drive",
+        "fileId": clean_file_id,
+        "updatedAtMs": int(time.time() * 1000),
+        "controllerUsername": user["username"],
+    }
+
+    await room_manager.broadcast(
+        f"/topic/room/{code}/sync",
+        json.dumps(
+            {
+                "action": "VIDEO_SELECTED",
+                "type": "VIDEO_SELECTED",
+                "roomCode": code,
+                "provider": "google_drive",
+                "fileId": clean_file_id,
+                "video": serialized_room.get("currentVideo"),
+                "currentTime": 0.0,
+                "playing": False,
+                "playbackRate": 1.0,
+                "isPublicAccess": probed["isPublicAccess"],
+                "controllerUsername": user["username"],
+                "serverTimestamp": int(time.time() * 1000),
+            }
+        ),
+    )
+
+    return {
+        "room": serialized_room,
+        "driveFile": probed,
+        "sharingNotice": (
+            None
+            if probed["isPublicAccess"]
+            else "This Google Drive video is private. Only room members whose connected Google accounts have Drive view permission will be able to play it."
+        ),
+    }
+
+
+def parse_drive_folder_id(url_or_id: str) -> str:
+    """Validate and extract folder ID from a Google Drive URL or return ID directly."""
+    try:
+        folder_id, _ = parse_drive_folder_input(url_or_id)
+        return folder_id
+    except DriveValidationError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/drive/folder")
+async def load_drive_folder(req: DriveFolder, request: Request, user: dict = Depends(require_admin)):
+    """Load video files from a Google Drive folder OR a single Drive video URL via official Drive API v3."""
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    raw_url = (req.folderUrl or "").strip()
+    try:
+        access_token, api_key, _ = await _resolve_drive_credentials_for_user(mongo_db, user["mongoId"])
+        if "/file/" in raw_url:
+            file_id = validate_drive_file_id(raw_url)
+            probed = await probe_drive_file_playback(
+                file_id=file_id,
+                user_rate_key=user["mongoId"],
+                access_token=access_token,
+                api_key=api_key,
+            )
+            drive_files = [probed]
+        else:
+            folder_id, resource_key = parse_drive_folder_input(raw_url)
+            listed = await list_drive_folder_videos(
+                folder_id=folder_id,
+                user_rate_key=user["mongoId"],
+                access_token=access_token,
+                api_key=api_key,
+                resource_key=resource_key,
+            )
+            drive_files = listed.get("videos") or []
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _translate_drive_exception(exc) from exc
+    if not drive_files:
+        raise HTTPException(
+            404,
+            "No supported video files found in this folder.",
+        )
+
+    with db_session() as db:
+        existing_drive = db.query(models.Video).filter_by(source="drive").all()
+        existing_drive_ids = {v.drive_file_id for v in existing_drive if v.drive_file_id}
+
+        added = []
+        for df in drive_files:
+            fid = df["fileId"]
+            if fid not in existing_drive_ids:
+                new_video = models.Video(
+                    title=df["fileName"],
+                    description="Streamed from Google Drive",
+                    source="drive",
+                    local_path=None,
+                    file_size=int(df.get("fileSize") or 0),
+                    duration=float(df.get("durationSeconds") or 180.0),
+                    checksum=None,
+                    content_type=df.get("mimeType") or "video/mp4",
+                    download_url=None,
+                    drive_file_id=fid,
+                    resolution=df.get("resolution"),
+                )
+                db.add(new_video)
+                db.flush()
+                existing_drive_ids.add(fid)
+                added.append(serialize_video(new_video))
+
+        all_drive_vids = db.query(models.Video).filter_by(source="drive").all()
+        serialized_all_drive = [serialize_video(v) for v in all_drive_vids]
+
+    return {"added": len(added), "total": len(drive_files), "videos": serialized_all_drive}
+
+
+
+# ─── Drive stream helpers ───────────────────────────────────────────────────
+
+# 2 MB chunks — large enough that the browser can build a solid play buffer
+# quickly (same order of magnitude as YouTube's initial segment size).
+_DRIVE_CHUNK_SIZE = 2 * 1024 * 1024  # 2 MB
+
+
+def _resolve_drive_response(
+    session: http_requests.Session,
+    file_id: str,
+    req_headers: dict,
+) -> http_requests.Response:
+    """
+    Resolve a Google Drive download URL, handling the virus-scan confirm page
+    that Drive shows for large files.  Returns a streaming Response object
+    whose body is the actual video data.
+    """
+    drive_url = f"https://drive.google.com/uc?export=download&id={file_id}"
+    resp = session.get(drive_url, headers=req_headers, stream=True,
+                       allow_redirects=True, timeout=30)
+
+    content_type_hdr = resp.headers.get("Content-Type", "")
+    if "text/html" not in content_type_hdr:
+        return resp  # Already a direct video stream — done.
+
+    # ── Virus-scan warning page: find the bypass token ──────────────────────
+    # 1. Cookie-based confirm token (common for smaller large files)
+    confirm_token = next(
+        (v for k, v in session.cookies.items() if "download_warning" in k.lower()),
+        None,
+    )
+    if confirm_token:
+        conf_url = f"{drive_url}&confirm={confirm_token}&uuid={uuid.uuid4()}"
+        return session.get(conf_url, headers=req_headers, stream=True,
+                           allow_redirects=True, timeout=30)
+
+    body_text = resp.text
+
+    # 2. Parse the download form hidden inputs
+    form_match = re.search(
+        r'<form id="download-form" action="([^"]+)"[^>]*>(.*?)</form>',
+        body_text, re.DOTALL,
+    )
+    if form_match:
+        action_url = form_match.group(1)
+        inputs_html = form_match.group(2)
+        params = [
+            f"{m.group(1)}={m.group(2)}"
+            for m in re.finditer(
+                r'<input type="hidden" name="([^"]+)" value="([^"]*)"',
+                inputs_html,
+            )
+        ]
+        if params:
+            conf_url = f"{action_url}?{'&'.join(params)}"
+            return session.get(conf_url, headers=req_headers, stream=True,
+                               allow_redirects=True, timeout=30)
+
+    # 3. Legacy href-based confirm link
+    m = re.search(
+        r'href="(https://drive\.google\.com/uc\?[^"]*confirm=[^"]+)"', body_text
+    ) or re.search(r'href="(/uc\?[^"]*confirm=[^"]+)"', body_text)
+    if m:
+        conf_url = m.group(1).replace("&amp;", "&")
+        if conf_url.startswith("/"):
+            conf_url = "https://drive.google.com" + conf_url
+        return session.get(conf_url, headers=req_headers, stream=True,
+                           allow_redirects=True, timeout=30)
+
+    # Could not bypass — return whatever we have and let the client deal with it
+    return resp
+
+
+@app.get("/api/drive/prefetch/{file_id}")
+async def prefetch_drive_video(file_id: str, user: dict = Depends(get_current_user)):
+    """Authorized metadata + tiny Range warm-up probe via official Drive API v3."""
+    mongo_db = get_mongo_database()
+    try:
+        clean_id = validate_drive_file_id(file_id)
+        access_token, api_key, _ = await _resolve_drive_credentials_for_user(mongo_db, user["mongoId"])
+        probed = await probe_drive_file_playback(
+            file_id=clean_id,
+            user_rate_key=user["mongoId"],
+            access_token=access_token,
+            api_key=api_key,
+        )
+        return {
+            "ready": True,
+            "fileId": clean_id,
+            "contentType": probed["mimeType"],
+            "contentLength": probed["fileSize"],
+            "totalSize": probed["fileSize"],
+            "supportsRange": probed["supportsRange"],
+        }
+    except Exception as exc:
+        return {"ready": False, "fileId": file_id, "error": str(exc)}
+
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Server-Side Cache System
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _cache_path(file_id: str) -> str:
+    """Return the local file path for a cached Drive file."""
+    # Sanitise file_id so it is safe as a filename
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", file_id)
+    return os.path.join(CACHE_DIR, f"{safe}.bin")
+
+
+def _start_background_download(file_id: str, content_type: str = "video/mp4") -> None:
+    """
+    Start downloading a Google Drive file to the local cache in a background
+    thread.  Safe to call multiple times — subsequent calls are no-ops if a
+    download is already in progress or complete.
+    """
+    with _cache_lock:
+        existing = drive_cache_db.get(file_id, {})
+        if existing.get("status") in ("downloading", "complete"):
+            return  # Already running or done — nothing to do
+        path = _cache_path(file_id)
+        drive_cache_db[file_id] = {
+            "status": "downloading",
+            "cached_bytes": 0,
+            "total_size": None,
+            "content_type": content_type,
+            "path": path,
+            "error": None,
+            "started_at": datetime.now().isoformat(),
+        }
+
+    def _download_worker():
+        WORKER_CHUNK = 512 * 1024  # 512 KB write chunks
+        path = _cache_path(file_id)
+        session = http_requests.Session()
+        req_headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/120.0.0.0 Safari/537.36"
+            ),
+        }
+        sha256_hash = hashlib.sha256()
+        try:
+            print(f"[Cache] Starting download: {file_id}", flush=True)
+            resp = _resolve_drive_response(session, file_id, req_headers)
+
+            # Read total size from headers
+            total_size = None
+            cl = resp.headers.get("Content-Length") or resp.headers.get("content-length")
+            if cl:
+                total_size = int(cl)
+            cr = resp.headers.get("Content-Range") or resp.headers.get("content-range")
+            if cr:
+                m = re.search(r"/(\d+)$", cr)
+                if m:
+                    total_size = int(m.group(1))
+            ct = resp.headers.get("Content-Type", "video/mp4")
+
+            with _cache_lock:
+                drive_cache_db[file_id]["total_size"] = total_size
+                drive_cache_db[file_id]["content_type"] = ct
+
+            written = 0
+            with open(path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=WORKER_CHUNK):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    sha256_hash.update(chunk)
+                    written += len(chunk)
+                    with _cache_lock:
+                        drive_cache_db[file_id]["cached_bytes"] = written
+
+            checksum = sha256_hash.hexdigest()
+            with _cache_lock:
+                drive_cache_db[file_id]["status"] = "complete"
+                drive_cache_db[file_id]["cached_bytes"] = written
+                drive_cache_db[file_id]["total_size"] = written  # authoritative
+                drive_cache_db[file_id]["checksum"] = checksum
+                drive_cache_db[file_id]["completed_at"] = datetime.now().isoformat()
+
+            # Update database
+            with db_session() as db:
+                db_vids = db.query(models.Video).filter_by(source="drive", drive_file_id=file_id).all()
+                for v in db_vids:
+                    v.file_size = written
+                    v.checksum = checksum
+                db.commit()
+
+            print(f"[Cache] Complete: {file_id} ({written:,} bytes, checksum: {checksum})", flush=True)
+
+        except Exception as exc:
+            print(f"[Cache] Error downloading {file_id}: {exc}", flush=True)
+            with _cache_lock:
+                drive_cache_db[file_id]["status"] = "error"
+                drive_cache_db[file_id]["error"] = str(exc)
+
+    t = threading.Thread(target=_download_worker, daemon=True)
+    t.start()
+
+
+def _serve_local_file(path: str, total_size: int, content_type: str, range_header: Optional[str]):
+    """
+    Serve a fully-cached local file with proper HTTP Range support.
+    Returns a StreamingResponse with status 206.
+    """
+    start, end = 0, total_size - 1
+
+    if range_header:
+        try:
+            raw = range_header.strip().split("=")[-1]
+            parts = raw.split("-")
+            if parts[0]:
+                start = int(parts[0])
+            if len(parts) > 1 and parts[1]:
+                end = int(parts[1])
+        except ValueError:
+            pass
+
+    # Clamp to file bounds
+    end = min(end, total_size - 1)
+    length = end - start + 1
+
+    headers = {
+        "Content-Range": f"bytes {start}-{end}/{total_size}",
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(length),
+        "Content-Type": content_type,
+    }
+
+    READ_CHUNK = 1 * 1024 * 1024  # 1 MB read chunks
+
+    def _iter():
+        with open(path, "rb") as f:
+            f.seek(start)
+            remaining = length
+            while remaining > 0:
+                data = f.read(min(READ_CHUNK, remaining))
+                if not data:
+                    break
+                yield data
+                remaining -= len(data)
+
+    return StreamingResponse(_iter(), status_code=206, headers=headers)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Upgraded Drive stream endpoint  (cache-aware)
+# ─────────────────────────────────────────────────────────────────────────────
+
+@app.get("/api/drive/stream/{file_id}")
+async def stream_drive_video(file_id: str, request: Request, user: dict = Depends(get_current_user)):
+    """Authorized official Drive Range stream without full-file disk downloads."""
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    range_header = request.headers.get("range")
+    try:
+        clean_id = validate_drive_file_id(file_id)
+        access_token, api_key, _ = await _resolve_drive_credentials_for_user(mongo_db, user["mongoId"])
+        status_code, out_headers, byte_iter = await stream_drive_file_range(
+            file_id=clean_id,
+            access_token=access_token,
+            api_key=api_key,
+            range_header=range_header,
+        )
+        return StreamingResponse(byte_iter, status_code=status_code, headers=out_headers)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _translate_drive_exception(exc) from exc
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Cache management REST endpoints
+# ─────────────────────────────────────────────────────────────────────────────
+
+@app.get("/api/drive/cache")
+async def list_cached_files(user: dict = Depends(require_admin)):
+    """List all cached Drive files and their download status."""
+    result = []
+    for fid, info in drive_cache_db.items():
+        total   = info.get("total_size") or 0
+        cached  = info.get("cached_bytes", 0)
+        percent = round(cached / total * 100, 1) if total else 0
+        result.append({
+            "fileId":       fid,
+            "status":       info.get("status"),
+            "cachedBytes":  cached,
+            "totalSize":    total,
+            "percent":      percent,
+            "contentType":  info.get("content_type"),
+            "startedAt":    info.get("started_at"),
+            "completedAt":  info.get("completed_at"),
+            "error":        info.get("error"),
+            "checksum":     info.get("checksum"),
+        })
+    return result
+
+
+@app.get("/api/drive/cache/{file_id}")
+async def get_cache_status(file_id: str, user: dict = Depends(get_current_user)):
+    """Return the current download/cache status for a single Drive file."""
+    info = drive_cache_db.get(file_id)
+    if not info:
+        # Also check if the file already exists on disk from a previous run
+        path = _cache_path(file_id)
+        if os.path.exists(path):
+            size = os.path.getsize(path)
+            # Calculate checksum
+            try:
+                with open(path, "rb") as f:
+                    chk = hashlib.sha256(f.read()).hexdigest()
+            except Exception:
+                chk = None
+            with _cache_lock:
+                drive_cache_db[file_id] = {
+                    "status": "complete",
+                    "cached_bytes": size,
+                    "total_size": size,
+                    "content_type": "video/mp4",
+                    "path": path,
+                    "error": None,
+                    "checksum": chk,
+                }
+            info = drive_cache_db[file_id]
+        else:
+            return {"fileId": file_id, "status": "not_cached", "cachedBytes": 0,
+                    "totalSize": None, "percent": 0}
+
+    total   = info.get("total_size") or 0
+    cached  = info.get("cached_bytes", 0)
+    percent = round(cached / total * 100, 1) if total else 0
+    return {
+        "fileId":      file_id,
+        "status":      info.get("status"),
+        "cachedBytes": cached,
+        "totalSize":   total,
+        "percent":     percent,
+        "contentType": info.get("content_type"),
+        "error":       info.get("error"),
+        "checksum":    info.get("checksum"),
+    }
+
+
+@app.delete("/api/drive/cache/{file_id}")
+async def evict_cache(file_id: str, user: dict = Depends(require_admin)):
+    """Remove a cached Drive file from disk and the in-memory registry."""
+    info = drive_cache_db.pop(file_id, None)
+    path = _cache_path(file_id)
+    if os.path.exists(path):
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+    if not info and not os.path.exists(path):
+        raise HTTPException(404, "No cached file found for this ID")
+    return {"message": f"Cache evicted for {file_id}"}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Viewer Pre-Buffer Readiness endpoint
+# ─────────────────────────────────────────────────────────────────────────────
+
+@app.get("/api/rooms/{code}/viewer-readiness")
+async def get_viewer_readiness(code: str, user: dict = Depends(get_current_user)):
+    """
+    Return the current viewer buffering readiness for a room.
+    Used by the admin to know when all viewers have buffered enough to play.
+    """
+    await ensure_room_membership_async(code, user["username"])
+
+    members        = room_manager.get_members(code)
+    total_viewers  = len(members)
+    ready_info     = viewer_ready_db.get(code, {})
+
+    _READY_THRESHOLD = 5.0  # seconds that count as "ready"
+
+    viewers_detail = [
+        {
+            "username":       u,
+            "bufferedSeconds": ready_info.get(u, 0.0),
+            "isReady":        ready_info.get(u, 0.0) >= _READY_THRESHOLD,
+        }
+        for u in members
+    ]
+
+    ready_count = sum(1 for v in viewers_detail if v["isReady"])
+    all_ready   = total_viewers > 0 and ready_count >= total_viewers
+
+    return {
+        "totalViewers":  total_viewers,
+        "readyViewers":  ready_count,
+        "allReady":      all_ready,
+        "viewers":       viewers_detail,
+    }
+
+
+
+class StompConnection:
+    def __init__(self, websocket: WebSocket):
+        self.websocket = websocket
+        self.username = None
+        self.user_id = None
+        self.room_code = None
+        self.subscriptions = {} # subscription_id -> destination
+
+def match_destination(subscription: str, target: str) -> bool:
+    if subscription == target:
+        return True
+    if "/typing/" in subscription and "/typing/" in target:
+        sub_prefix = subscription.split("/typing/")[0]
+        target_prefix = target.split("/typing/")[0]
+        return sub_prefix == target_prefix
+    return False
+
+def parse_stomp_frame(frame_text: str):
+    if frame_text.endswith('\x00'):
+        frame_text = frame_text[:-1]
+    
+    lines = frame_text.split('\n')
+    if not lines or not lines[0].strip():
+        return None
+        
+    command = lines[0].strip()
+    headers = {}
+    idx = 1
+    while idx < len(lines) and lines[idx].strip():
+        line = lines[idx]
+        if ':' in line:
+            k, v = line.split(':', 1)
+            headers[k.strip()] = v.strip()
+        idx += 1
+    
+    body = '\n'.join(lines[idx+1:])
+    return {"command": command, "headers": headers, "body": body}
+
+def make_stomp_frame(command: str, headers: dict, body: str = ""):
+    header_lines = "\n".join(f"{k}:{v}" for k, v in headers.items())
+    frame = f"{command}\n{header_lines}\n\n{body}\x00"
+    return frame
+
+class StompRoomManager:
+    def __init__(self):
+        self.room_members: Dict[str, Set[str]] = {}
+        self.peak_users: Dict[str, int] = {}
+        self.latencies: Dict[str, List[float]] = {}
+        self.connections: Dict[WebSocket, StompConnection] = {}
+
+    def add_member(self, room_code: str, username: str):
+        if room_code not in self.room_members:
+            self.room_members[room_code] = set()
+        self.room_members[room_code].add(username)
+        current_count = len(self.room_members[room_code])
+        if current_count > self.peak_users.get(room_code, 0):
+            self.peak_users[room_code] = current_count
+
+    def remove_member(self, room_code: str, username: str):
+        if room_code in self.room_members:
+            self.room_members[room_code].discard(username)
+
+    def get_members(self, room_code: str) -> set:
+        return self.room_members.get(room_code, set())
+
+    def record_latency(self, room_code: str, latency: float):
+        if room_code not in self.latencies:
+            self.latencies[room_code] = []
+        self.latencies[room_code].append(latency)
+
+    def get_avg_latency(self, room_code: str) -> float:
+        lats = self.latencies.get(room_code, [])
+        if not lats:
+            return 0.0
+        return sum(lats) / len(lats)
+
+    async def broadcast(self, destination: str, body: str, headers: dict = None):
+        if headers is None:
+            headers = {}
+            
+        for conn in list(self.connections.values()):
+            for sub_id, sub_dest in conn.subscriptions.items():
+                if match_destination(sub_dest, destination):
+                    msg_headers = {
+                        "subscription": sub_id,
+                        "message-id": f"msg-{id(conn)}-{int(time.time()*1000)}",
+                        "destination": destination,
+                        "content-type": "application/json"
+                    }
+                    msg_headers.update(headers)
+                    frame = make_stomp_frame("MESSAGE", msg_headers, body)
+                    try:
+                        await conn.websocket.send_text(frame)
+                    except Exception:
+                        pass
+
+room_manager = StompRoomManager()
+
+@app.websocket("/ws-sync/websocket")
+async def websocket_endpoint(websocket: WebSocket):
+    subprotocol = None
+    sec_proto = websocket.headers.get("sec-websocket-protocol")
+    if sec_proto:
+        for proto in sec_proto.split(","):
+            proto = proto.strip()
+            if proto in ("v10.stomp", "v11.stomp"):
+                subprotocol = proto
+                break
+    await websocket.accept(subprotocol=subprotocol)
+    print(f"[WS] Connection accepted with subprotocol: {subprotocol}", flush=True)
+    conn = StompConnection(websocket)
+    room_manager.connections[websocket] = conn
+    
+    try:
+        while True:
+            data = await websocket.receive_text()
+            print(f"[WS] Received raw data: {repr(data)}", flush=True)
+            if not data.strip():
+                # STOMP heartbeat
+                continue
+                
+            frame = parse_stomp_frame(data)
+            if not frame:
+                print("[WS] Failed to parse STOMP frame", flush=True)
+                continue
+                
+            cmd = frame["command"]
+            headers = frame["headers"]
+            body = frame["body"]
+            print(f"[WS] Command: {cmd}, Destination: {headers.get('destination')}", flush=True)
+            
+            if cmd in ("CONNECT", "STOMP"):
+                # Require valid JWT token on WebSocket CONNECT
+                auth_header = headers.get("Authorization") or headers.get("authorization")
+                if not auth_header or not auth_header.startswith("Bearer "):
+                    err_frame = make_stomp_frame("ERROR", {"message": "Authentication required"}, "Missing Bearer token")
+                    await websocket.send_text(err_frame)
+                    await websocket.close(code=1008)
+                    break
+
+                token = auth_header[len("Bearer "):]
+                try:
+                    verified_username = verify_jwt(token)
+                    user_doc = await _get_user_repo().get_by_username(verified_username)
+                    if not user_doc or not bool(user_doc.get("active", True)):
+                        raise ValueError("User not found or inactive")
+                    _cache_user_summary(user_doc)
+                    conn.username = verified_username
+                    conn.user_id = str(user_doc["_id"])
+                except Exception as exc:
+                    err_frame = make_stomp_frame("ERROR", {"message": "Authentication failed"}, str(exc))
+                    await websocket.send_text(err_frame)
+                    await websocket.close(code=1008)
+                    break
+
+                resp = make_stomp_frame("CONNECTED", {
+                    "version": "1.1",
+                    "heart-beat": "0,0"
+                })
+                await websocket.send_text(resp)
+
+            elif cmd == "SUBSCRIBE":
+                if not conn.username:
+                    err_frame = make_stomp_frame("ERROR", {"message": "Unauthenticated subscription rejected"})
+                    await websocket.send_text(err_frame)
+                    await websocket.close(code=1008)
+                    break
+
+                sub_id = headers.get("id")
+                dest = headers.get("destination") or ""
+                parts = dest.split("/")
+                # Expected room topic: /topic/room/{roomCode}/{channel}...
+                if len(parts) < 5 or parts[1] != "topic" or parts[2] != "room":
+                    err_frame = make_stomp_frame("ERROR", {"message": "Unauthorized subscription topic"})
+                    await websocket.send_text(err_frame)
+                    continue
+
+                sub_room_code = parts[3]
+                sub_channel = parts[4]
+                authorized_sub = False
+                err_detail = "Forbidden: not authorized for this room topic"
+                try:
+                    room_doc = await ensure_room_membership_async(sub_room_code, conn.username)
+                    if sub_channel == "kick" and len(parts) >= 6:
+                        target_kick = parts[5]
+                        authorized_sub = (target_kick == conn.username) or RoomRepository.is_creator(
+                            room_doc, conn.user_id
+                        )
+                    else:
+                        authorized_sub = True
+                except HTTPException as exc:
+                    authorized_sub = False
+                    err_detail = f"Forbidden: {exc.detail}"
+
+                if not authorized_sub:
+                    err_frame = make_stomp_frame("ERROR", {"message": err_detail})
+                    await websocket.send_text(err_frame)
+                    continue
+
+                if sub_id and dest:
+                    conn.subscriptions[sub_id] = dest
+
+            elif cmd == "UNSUBSCRIBE":
+                sub_id = headers.get("id")
+                if sub_id and sub_id in conn.subscriptions:
+                    del conn.subscriptions[sub_id]
+
+            elif cmd == "SEND":
+                if not conn.username:
+                    continue
+
+                dest = headers.get("destination", "")
+
+                # Check room code in destination path
+                # e.g., /app/room/{roomCode}/join
+                parts = dest.split('/')
+                room_code = None
+                action = None
+
+                if len(parts) >= 4 and parts[1] == "app" and parts[2] == "room":
+                    room_code = parts[3]
+                    action = parts[4] if len(parts) > 4 else None
+
+                if not room_code:
+                    continue
+
+                # Enforce MongoDB room membership and active status on all room SEND operations
+                try:
+                    room_doc = await ensure_room_membership_async(room_code, conn.username)
+                except HTTPException as exc:
+                    err_frame = make_stomp_frame("ERROR", {"message": f"Forbidden: {exc.detail}"})
+                    await websocket.send_text(err_frame)
+                    continue
+
+                conn.room_code = room_code
+
+                if action == "join":
+                    if conn.username:
+                        room_manager.add_member(room_code, conn.username)
+                        mongo_db = get_mongo_database()
+                        if mongo_db is not None:
+                            await RoomMembershipRepository(mongo_db).set_connection_status(
+                                room_code=room_code, username=conn.username, status="ACTIVE"
+                            )
+
+                        join_msg = {
+                            "sender": "System",
+                            "content": f"{conn.username} joined the room",
+                            "type": "JOIN",
+                            "timestamp": datetime.now().isoformat(),
+                        }
+                        await room_manager.broadcast(f"/topic/room/{room_code}/chat", json.dumps(join_msg))
+
+                        if mongo_db is not None:
+                            await _broadcast_room_state(
+                                room_doc,
+                                mongo_db,
+                                event_type="ROOM_MEMBER_CONNECTED",
+                                actor_username=conn.username,
+                                target_username=conn.username,
+                                message=f"{conn.username} connected to the room.",
+                            )
+                        else:
+                            members = list(room_manager.get_members(room_code))
+                            await room_manager.broadcast(f"/topic/room/{room_code}/participants", json.dumps(members))
+
+                elif action == "leave":
+                    if conn.username:
+                        was_connected = conn.username in room_manager.get_members(room_code)
+                        has_other_tab = any(
+                            other is not conn and other.username == conn.username and other.room_code == room_code
+                            for other in room_manager.connections.values()
+                        )
+                        if not has_other_tab:
+                            room_manager.remove_member(room_code, conn.username)
+                            await browser_control_plane.handle_user_disconnected(room_code, conn.username)
+                            mongo_db = get_mongo_database()
+                            if mongo_db is not None:
+                                await RoomMembershipRepository(mongo_db).set_connection_status(
+                                    room_code=room_code, username=conn.username, status="OFFLINE"
+                                )
+                            if was_connected:
+                                leave_msg = {
+                                    "sender": "System",
+                                    "content": f"{conn.username} left the room",
+                                    "type": "LEAVE",
+                                    "timestamp": datetime.now().isoformat(),
+                                }
+                                await room_manager.broadcast(f"/topic/room/{room_code}/chat", json.dumps(leave_msg))
+                                if mongo_db is not None:
+                                    await _broadcast_room_state(
+                                        room_doc,
+                                        mongo_db,
+                                        event_type="ROOM_MEMBER_DISCONNECTED",
+                                        actor_username=conn.username,
+                                        target_username=conn.username,
+                                        message=f"{conn.username} disconnected from the room.",
+                                    )
+                                else:
+                                    members = list(room_manager.get_members(room_code))
+                                    await room_manager.broadcast(f"/topic/room/{room_code}/participants", json.dumps(members))
+                        conn.room_code = None
+                elif action == "chat":
+                    if conn.username:
+                        try:
+                            msg_data = json.loads(body)
+                        except Exception:
+                            msg_data = {"content": body}
+                            
+                        with db_session() as db:
+                            new_msg = models.ChatMessage(
+                                room_code=room_code,
+                                sender=conn.username,
+                                content=msg_data.get("content", ""),
+                                type=msg_data.get("type", "TEXT")
+                            )
+                            db.add(new_msg)
+                            db.flush()
+                            
+                            saved_msg = {
+                                "id": new_msg.id,
+                                "sender": new_msg.sender,
+                                "content": new_msg.content,
+                                "type": new_msg.type,
+                                "timestamp": new_msg.timestamp
+                            }
+                            db.commit()
+                        
+                        await room_manager.broadcast(f"/topic/room/{room_code}/chat", json.dumps(saved_msg))
+                        
+                elif action == "sync":
+                    if conn.username:
+                        mongo_db = get_mongo_database()
+                        try:
+                            msg_data = json.loads(body)
+                        except Exception:
+                            msg_data = {}
+
+                        action_type = str(msg_data.get("action") or "").upper()
+                        now_ms = int(time.time() * 1000)
+                        creator_username = (room_doc.get("creator") or {}).get("username") or ""
+                        runtime = room_playback_runtime.get(room_code, {})
+
+                        # 1. Non-destructive room member sync request / local telemetry events
+                        if action_type == "SYNC_REQUEST":
+                            live = _compute_live_playback_snapshot(room_doc, now_ms=now_ms)
+                            sync_state_payload = {
+                                "action": "SYNC_STATE",
+                                "room_id": room_code,
+                                "roomCode": room_code,
+                                "provider": live["provider"],
+                                "file_id": live["fileId"],
+                                "fileId": live["fileId"],
+                                "status": "playing" if live["playing"] else "paused",
+                                "playing": live["playing"],
+                                "current_time": live["currentTime"],
+                                "currentTime": live["currentTime"],
+                                "playback_rate": live["playbackRate"],
+                                "playbackRate": live["playbackRate"],
+                                "updated_at": now_ms,
+                                "serverTimestamp": now_ms,
+                                "controller_user_id": live["lastUpdatedById"],
+                                "controllerUsername": live["controllerUsername"] or creator_username,
+                                "targetUsername": conn.username,
+                            }
+                            await room_manager.broadcast(
+                                f"/topic/room/{room_code}/sync",
+                                json.dumps(sync_state_payload),
+                            )
+                            continue
+
+                        if action_type == "TIME_HEARTBEAT":
+                            is_hb_ctrl = RoomRepository.is_creator(room_doc, conn.user_id)
+                            if not is_hb_ctrl and mongo_db is not None:
+                                is_hb_ctrl = await RoomMembershipRepository(mongo_db).has_full_access(
+                                    room_code=room_code, username=conn.username
+                                )
+                            if is_hb_ctrl:
+                                try:
+                                    hb_time = max(0.0, float(msg_data.get("currentTime", 0.0) or 0.0))
+                                except (TypeError, ValueError):
+                                    hb_time = 0.0
+                                try:
+                                    hb_rate = max(0.25, min(float(msg_data.get("playbackRate", runtime.get("playbackRate", 1.0)) or 1.0), 4.0))
+                                except (TypeError, ValueError):
+                                    hb_rate = 1.0
+                                playback = room_doc.get("playbackState") or {}
+                                hb_playing = bool(msg_data.get("playing")) if "playing" in msg_data else bool(playback.get("playing", False))
+                                room_playback_runtime[room_code] = {
+                                    "currentTime": hb_time,
+                                    "playing": hb_playing,
+                                    "playbackRate": hb_rate,
+                                    "provider": msg_data.get("provider") or runtime.get("provider"),
+                                    "fileId": msg_data.get("fileId") or runtime.get("fileId"),
+                                    "updatedAtMs": now_ms,
+                                    "controllerUsername": conn.username,
+                                }
+                            continue
+
+                        if action_type == "QUALITY_CHANGED":
+                            # Quality is local to each viewer; report telemetry without overwriting room state
+                            await room_manager.broadcast(
+                                f"/topic/room/{room_code}/sync",
+                                json.dumps(
+                                    {
+                                        "action": "QUALITY_CHANGED",
+                                        "sender": conn.username,
+                                        "quality": msg_data.get("quality"),
+                                        "roomCode": room_code,
+                                        "serverTimestamp": now_ms,
+                                    }
+                                ),
+                            )
+                            continue
+
+                        has_control = RoomRepository.is_creator(room_doc, conn.user_id)
+                        if not has_control and mongo_db is not None:
+                            has_control = await RoomMembershipRepository(mongo_db).has_full_access(
+                                room_code=room_code, username=conn.username
+                            )
+
+                        # Viewers reporting individual BUFFERING/PLAYBACK_ERROR never pause the entire room
+                        if action_type in {"BUFFERING", "PLAYBACK_ERROR"} and not has_control:
+                            await room_manager.broadcast(
+                                f"/topic/room/{room_code}/sync",
+                                json.dumps(
+                                    {
+                                        "action": action_type,
+                                        "sender": conn.username,
+                                        "isController": False,
+                                        "currentTime": float(msg_data.get("currentTime", 0.0) or 0.0),
+                                        "reason": msg_data.get("reason"),
+                                        "serverTimestamp": now_ms,
+                                    }
+                                ),
+                            )
+                            continue
+
+                        if not has_control:
+                            err_frame = make_stomp_frame(
+                                "ERROR",
+                                {"message": "Only the room owner or a member with Full Access can control playback."},
+                            )
+                            await websocket.send_text(err_frame)
+                            continue
+
+                        client_time = msg_data.get("clientTime")
+                        if client_time:
+                            latency = now_ms - int(client_time)
+                            if latency > 0:
+                                room_manager.record_latency(room_code, latency)
+
+                        current_time = float(msg_data.get("currentTime", 0.0) or 0.0)
+                        try:
+                            playback_rate = float(msg_data.get("playbackRate", runtime.get("playbackRate", 1.0)) or 1.0)
+                            playback_rate = max(0.25, min(playback_rate, 4.0))
+                        except (TypeError, ValueError):
+                            playback_rate = 1.0
+
+                        if mongo_db is None:
+                            err_frame = make_stomp_frame(
+                                "ERROR",
+                                {"message": "Failed to persist playback state: MongoDB unavailable"},
+                            )
+                            await websocket.send_text(err_frame)
+                            continue
+
+                        try:
+                            updated_room = await RoomRepository(mongo_db).update_playback_state(
+                                room_code,
+                                action_type=action_type,
+                                current_time=current_time,
+                                updated_by_id=conn.user_id,
+                            )
+                            if updated_room is None:
+                                raise RuntimeError("Room not found during playback state update")
+                        except Exception as exc:
+                            err_frame = make_stomp_frame(
+                                "ERROR",
+                                {"message": "Failed to persist playback state"},
+                                str(exc),
+                            )
+                            await websocket.send_text(err_frame)
+                            continue
+
+                        updated_playback = updated_room.get("playbackState") or {}
+                        is_playing = bool(updated_playback.get("playing", False))
+                        room_playback_runtime[room_code] = {
+                            "currentTime": current_time,
+                            "playing": is_playing,
+                            "playbackRate": playback_rate,
+                            "provider": msg_data.get("provider") or runtime.get("provider"),
+                            "fileId": msg_data.get("fileId") or runtime.get("fileId"),
+                            "updatedAtMs": now_ms,
+                            "controllerUsername": conn.username,
+                        }
+
+                        # Always include the authoritative playing state & server timestamp in broadcast
+                        msg_data["action"] = action_type
+                        msg_data["sender"] = conn.username
+                        msg_data["controllerUsername"] = conn.username
+                        msg_data["isController"] = True
+                        msg_data["playing"] = is_playing
+                        msg_data["playbackRate"] = playback_rate
+                        msg_data["serverTimestamp"] = now_ms
+                        msg_data["status"] = "playing" if is_playing else "paused"
+                        msg_data["current_time"] = current_time
+                        msg_data["updated_at"] = now_ms
+                        await room_manager.broadcast(f"/topic/room/{room_code}/sync", json.dumps(msg_data))
+                        
+                elif action == "location":
+                    if conn.username:
+                        mongo_db = get_mongo_database()
+                        if mongo_db is None:
+                            err_frame = make_stomp_frame("ERROR", {"message": "Database unavailable for location update"})
+                            await websocket.send_text(err_frame)
+                            continue
+                        membership_repo = RoomMembershipRepository(mongo_db)
+                        membership_doc = await membership_repo.get_membership(
+                            room_code=room_code, username=conn.username
+                        )
+                        if not membership_doc or not bool(membership_doc.get("locationSharingEnabled", False)):
+                            err_frame = make_stomp_frame(
+                                "ERROR",
+                                {"message": "Location sharing is disabled. Opt in before sharing location."},
+                            )
+                            await websocket.send_text(err_frame)
+                            continue
+
+                        try:
+                            msg_data = json.loads(body)
+                        except Exception:
+                            msg_data = {}
+
+                        try:
+                            approx_lat, approx_lng = _validate_and_round_coordinates(
+                                msg_data.get("latitude"), msg_data.get("longitude")
+                            )
+                        except ValueError as exc:
+                            err_frame = make_stomp_frame("ERROR", {"message": str(exc)})
+                            await websocket.send_text(err_frame)
+                            continue
+
+                        user_doc = await UserRepository(mongo_db).get_by_username(conn.username)
+                        full_name = (user_doc.get("fullName") or user_doc.get("displayName")) if user_doc else None
+                        broadcast_loc, changed = _store_room_approximate_location(
+                            room_code=room_code,
+                            username=conn.username,
+                            full_name=full_name,
+                            latitude=approx_lat,
+                            longitude=approx_lng,
+                        )
+                        await membership_repo.mark_activity(room_code=room_code, username=conn.username)
+                        if changed:
+                            await room_manager.broadcast(
+                                f"/topic/room/{room_code}/location", json.dumps(broadcast_loc)
+                            )
+                            await _broadcast_room_state(
+                                room_doc,
+                                mongo_db,
+                                event_type="ROOM_LOCATION_UPDATED",
+                                actor_username=conn.username,
+                                target_username=conn.username,
+                                extra={"location": broadcast_loc},
+                            )
+                        
+                elif action == "typing":
+                    if conn.username:
+                        await room_manager.broadcast(f"/topic/room/{room_code}/typing/{conn.username}", body)
+ 
+                elif action == "viewer_ready":
+                    # Viewer reports if they are ready (meaning local download & verification complete).
+                    # Body: {"isReady": true, "bufferedSeconds": 6.2}
+                    if conn.username:
+                        try:
+                            msg_data = json.loads(body)
+                        except Exception:
+                            msg_data = {}
+ 
+                        is_ready = bool(msg_data.get("isReady", False))
+                        buffered = float(msg_data.get("bufferedSeconds", 0.0))
+                        _READY_THRESHOLD = 5.0
+                        
+                        ready_val = 10.0 if (is_ready or buffered >= _READY_THRESHOLD) else 0.0
+ 
+                        if room_code not in viewer_ready_db:
+                            viewer_ready_db[room_code] = {}
+                        viewer_ready_db[room_code][conn.username] = ready_val
+ 
+                        # Tally readiness across all room members
+                        members       = room_manager.get_members(room_code)
+                        total         = len(members)
+                        ready_info    = viewer_ready_db.get(room_code, {})
+                        ready_count   = sum(
+                            1 for u in members if ready_info.get(u, 0.0) >= _READY_THRESHOLD
+                        )
+                        all_ready     = total > 0 and ready_count >= total
+ 
+                        viewers_detail = [
+                            {
+                                "username":       u,
+                                "bufferedSeconds": ready_info.get(u, 0.0),
+                                "isReady":        ready_info.get(u, 0.0) >= _READY_THRESHOLD,
+                            }
+                            for u in members
+                        ]
+ 
+                        status_msg = {
+                            "type":         "VIEWER_READY_STATUS",
+                            "readyViewers": ready_count,
+                            "totalViewers": total,
+                            "allReady":     all_ready,
+                            "viewers":      viewers_detail,
+                        }
+ 
+                        print(
+                            f"[ViewerReady] {room_code}: {ready_count}/{total} ready "
+                            f"(last: {conn.username} is_ready={is_ready})",
+                            flush=True,
+                        )
+ 
+                        # Broadcast to the whole room — admin listens to unlock Play
+                        await room_manager.broadcast(
+                            f"/topic/room/{room_code}/sync", json.dumps(status_msg)
+                        )
+ 
+                elif action == "kick":
+                    # Check if target username is in the sub-path
+                    # e.g., /app/room/{roomCode}/kick/{targetUsername}
+                    if len(parts) >= 6:
+                        target_username = parts[5]
+                        mongo_db = get_mongo_database()
+                        if mongo_db is None:
+                            err_frame = make_stomp_frame(
+                                "ERROR",
+                                {"message": "Failed to process kick: MongoDB unavailable"},
+                            )
+                            await websocket.send_text(err_frame)
+                            continue
+
+                        latest_room = await RoomRepository(mongo_db).get_by_code(room_code)
+                        if not latest_room or not bool(latest_room.get("active", True)):
+                            err_frame = make_stomp_frame("ERROR", {"message": "Room not found or inactive"})
+                            await websocket.send_text(err_frame)
+                            continue
+
+                        is_creator = RoomRepository.is_creator(latest_room, conn.user_id)
+                        can_manage_members = is_creator
+                        if not can_manage_members:
+                            can_manage_members = await RoomMembershipRepository(mongo_db).can_manage_participants(
+                                room_code=room_code, username=conn.username
+                            )
+                        if not can_manage_members:
+                            err_frame = make_stomp_frame(
+                                "ERROR",
+                                {"message": "Only the room owner or an allowed Full Access member can remove participants."},
+                            )
+                            await websocket.send_text(err_frame)
+                            continue
+
+                        creator_username = (latest_room.get("creator") or {}).get("username")
+                        if target_username == conn.username or target_username == creator_username:
+                            err_frame = make_stomp_frame(
+                                "ERROR",
+                                {"message": "Cannot kick the room creator"},
+                            )
+                            await websocket.send_text(err_frame)
+                            continue
+
+                        try:
+                            await _execute_remove_room_member(
+                                latest_room,
+                                mongo_db,
+                                actor_username=conn.username,
+                                actor_user_id=conn.user_id,
+                                target_username=target_username,
+                            )
+                        except HTTPException as exc:
+                            err_frame = make_stomp_frame("ERROR", {"message": str(exc.detail)})
+                            await websocket.send_text(err_frame)
+                            continue
+                            
+            elif cmd == "DISCONNECT":
+                break
+                
+    except WebSocketDisconnect:
+        print("[WS] WebSocketDisconnect", flush=True)
+    except Exception as e:
+        import traceback
+        print(f"[WS] Exception in websocket: {e}", flush=True)
+        traceback.print_exc()
+    finally:
+        print("[WS] Connection cleanup", flush=True)
+        # Cleanup connection (shield from teardown cancellation so disconnect broadcast completes)
+        with anyio.CancelScope(shield=True):
+            if websocket in room_manager.connections:
+                c = room_manager.connections[websocket]
+                del room_manager.connections[websocket]
+                if c.username and c.room_code:
+                    has_other_tab = any(
+                        other.username == c.username and other.room_code == c.room_code
+                        for other in room_manager.connections.values()
+                    )
+                    was_connected = c.username in room_manager.get_members(c.room_code)
+                    if not has_other_tab:
+                        room_manager.remove_member(c.room_code, c.username)
+                        await browser_control_plane.handle_user_disconnected(c.room_code, c.username)
+                        mongo_db = get_mongo_database()
+                        if mongo_db is not None:
+                            await RoomMembershipRepository(mongo_db).set_connection_status(
+                                room_code=c.room_code, username=c.username, status="OFFLINE"
+                            )
+                        if was_connected:
+                            leave_msg = {
+                                "sender": "System",
+                                "content": f"{c.username} left the room",
+                                "type": "LEAVE",
+                                "timestamp": datetime.now().isoformat(),
+                            }
+                            await room_manager.broadcast(f"/topic/room/{c.room_code}/chat", json.dumps(leave_msg))
+                            if mongo_db is not None:
+                                disconnected_room = await RoomRepository(mongo_db).get_by_code(c.room_code)
+                                if disconnected_room and bool(disconnected_room.get("active", True)):
+                                    await _broadcast_room_state(
+                                        disconnected_room,
+                                        mongo_db,
+                                        event_type="ROOM_MEMBER_DISCONNECTED",
+                                        actor_username=c.username,
+                                        target_username=c.username,
+                                        message=f"{c.username} disconnected from the room.",
+                                    )
+                                else:
+                                    members = list(room_manager.get_members(c.room_code))
+                                    await room_manager.broadcast(f"/topic/room/{c.room_code}/participants", json.dumps(members))
+                            else:
+                                members = list(room_manager.get_members(c.room_code))
+                                await room_manager.broadcast(f"/topic/room/{c.room_code}/participants", json.dumps(members))
+
+
+app.include_router(
+    build_browser_router(
+        control_plane=browser_control_plane,
+        get_current_user=get_current_user,
+        verify_jwt_fn=verify_jwt,
+        ensure_room_membership_fn=ensure_room_membership_async,
+        require_room_creator_fn=require_room_creator_async,
+        get_active_members_fn=get_active_members_async,
+        has_room_full_access_fn=has_room_full_access_async,
+    )
+)
