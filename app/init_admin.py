@@ -68,6 +68,7 @@ async def initialize_first_admin(
         password_hash=password_hash,
         role="ROLE_ADMIN",
         active=True,
+        is_team_member=True,
     )
     serialized = UserRepository.serialize_user(created)
     if serialized is None:
@@ -86,14 +87,31 @@ async def _run_cli(username: str, password: str) -> dict[str, Any]:
         await db_mod.close_mongo_connection()
 
 
+async def _run_grant_team(username: str) -> dict[str, Any]:
+    connected = await db_mod.connect_to_mongo()
+    if not connected:
+        raise RuntimeError("Failed to connect to MongoDB. Check MONGODB_URI and MONGODB_DATABASE.")
+    try:
+        db = db_mod.get_mongo_database()
+        updated = await UserRepository(db).grant_team_member(username)
+        if updated is None:
+            raise LookupError(f"User '{username}' not found.")
+        serialized = UserRepository.serialize_user(updated)
+        if serialized is None:
+            raise RuntimeError("Failed to serialize updated team account.")
+        return serialized
+    finally:
+        await db_mod.close_mongo_connection()
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m app.init_admin",
-        description="Safely initialize the first Movbee ROLE_ADMIN user in MongoDB.",
+        description="Safely initialize the first Movbee ROLE_ADMIN / team user in MongoDB.",
     )
     parser.add_argument(
         "--username",
-        required=True,
+        default=None,
         help="Explicit username for the first ROLE_ADMIN account (no default).",
     )
     parser.add_argument(
@@ -101,7 +119,28 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=None,
         help="Optional name of an environment variable holding the operator-provided password.",
     )
+    parser.add_argument(
+        "--grant-team",
+        default=None,
+        help="Grant Movbee internal team privileges (isTeamMember=true) to an existing active ROLE_ADMIN username.",
+    )
     args = parser.parse_args(argv)
+
+    if args.grant_team:
+        try:
+            updated = asyncio.run(_run_grant_team(args.grant_team))
+        except (LookupError, ValueError, RuntimeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        print(
+            f"Granted team privileges: id={updated['id']} username={updated['username']} "
+            f"role={updated['role']} isTeamMember={updated.get('isTeamMember')}"
+        )
+        return 0
+
+    if not args.username:
+        print("ERROR: Either --username or --grant-team is required.", file=sys.stderr)
+        return 2
 
     if args.password_env:
         password = os.environ.get(args.password_env, "")

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from bson import ObjectId
-from pymongo import ASCENDING
+from pymongo import ASCENDING, DESCENDING
 
 from .base import (
     format_iso_utc,
@@ -92,3 +92,20 @@ class ChatMessageRepository:
         if limit > 0:
             cursor = cursor.limit(limit)
         return [doc async for doc in cursor]
+
+    async def list_latest_by_room_code(
+        self,
+        room_code: str,
+        *,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Fetch latest N chat messages via reverse ix_chat_roomCode_timestamp scan, returned chronologically."""
+        capped = max(1, min(int(limit), 500))
+        cursor = (
+            self.collection.find({"roomCode": room_code})
+            .sort([("timestamp", DESCENDING), ("_id", DESCENDING)])
+            .limit(capped)
+        )
+        docs = [doc async for doc in cursor]
+        docs.reverse()
+        return docs

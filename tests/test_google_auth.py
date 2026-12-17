@@ -404,24 +404,51 @@ async def test_google_registration_account_type_viewer_admin_pending_and_link_pr
     assert res_v_retry.json()["role"] == "ROLE_USER"
     assert res_v_retry.json()["isNewUser"] is False
 
-    # 3. Direct Admin Google registration -> creates ROLE_ADMIN directly (no invitation required)
+    # 3. Uninvited Google Admin registration -> creates ROLE_USER + adminRequestStatus=PENDING until approved/invited
     res_a = client.post(
         "/api/auth/google",
         json={"credential": "tok-req-admin", "accountType": "ADMIN"},
     )
     assert res_a.status_code == 200
-    assert res_a.json()["role"] == "ROLE_ADMIN"
+    assert res_a.json()["role"] == "ROLE_USER"
+    assert res_a.json()["adminRequestStatus"] == "PENDING"
     assert res_a.json()["isNewUser"] is True
 
+    # Invited Google Admin registration consumes invitation -> receives ROLE_ADMIN directly
+    from app.init_admin import initialize_first_admin
+    from app.repositories import AdminAuthorizationRepository
+
+    inviter = await initialize_first_admin(mock_mongo_db, username="g_root_admin", password="Root!Password1")
+    await AdminAuthorizationRepository(mock_mongo_db).create_invitation(
+        email="invited_google@workspace.org",
+        invited_by_id=inviter["id"],
+        invited_by_username=inviter["username"],
+    )
+    claims_by_tok["tok-invited-admin"] = {
+        "iss": "https://accounts.google.com",
+        "aud": "1234567890-testclient.apps.googleusercontent.com",
+        "sub": "sub-g-invited-admin",
+        "email": "invited_google@workspace.org",
+        "email_verified": True,
+        "name": "Invited Google Admin",
+    }
+    res_invited = client.post(
+        "/api/auth/google",
+        json={"credential": "tok-invited-admin", "accountType": "ADMIN"},
+    )
+    assert res_invited.status_code == 200
+    assert res_invited.json()["role"] == "ROLE_ADMIN"
+    assert res_invited.json()["isNewUser"] is True
+
     # Returning Google Admin login without expectedRole automatically authenticates as ROLE_ADMIN
-    auto_admin = client.post("/api/auth/google", json={"credential": "tok-req-admin"})
+    auto_admin = client.post("/api/auth/google", json={"credential": "tok-invited-admin"})
     assert auto_admin.status_code == 200
     assert auto_admin.json()["role"] == "ROLE_ADMIN"
 
     # Existing Admin signing in with accountType=VIEWER NEVER downgrades ROLE_ADMIN
     keep_admin = client.post(
         "/api/auth/google",
-        json={"credential": "tok-req-admin", "accountType": "VIEWER"},
+        json={"credential": "tok-invited-admin", "accountType": "VIEWER"},
     )
     assert keep_admin.status_code == 200
     assert keep_admin.json()["role"] == "ROLE_ADMIN"

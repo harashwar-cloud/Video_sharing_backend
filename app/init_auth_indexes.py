@@ -24,6 +24,15 @@ def _normalize_key_spec(key_spec: list[tuple[str, int]]) -> list[tuple[str, int]
     return [(str(k), int(d)) for k, d in key_spec]
 
 
+def _normalize_filter_expr(expr: Any) -> Any:
+    """Recursively normalize SON/mapping structures so equality checks stay order-independent."""
+    if isinstance(expr, dict):
+        return {str(k): _normalize_filter_expr(v) for k, v in expr.items()}
+    if isinstance(expr, list):
+        return [_normalize_filter_expr(v) for v in expr]
+    return expr
+
+
 async def check_user_auth_duplicates(db: Any) -> list[str]:
     """Return a list of duplicate conflicts preventing unique email/googleSub index creation."""
     conflicts: list[str] = []
@@ -60,12 +69,12 @@ async def ensure_index_safe(
         current = existing_info[name]
         cur_keys = _normalize_key_spec(current.get("key") or [])
         cur_unique = bool(current.get("unique", False))
-        cur_partial = current.get("partialFilterExpression")
+        cur_partial = _normalize_filter_expr(current.get("partialFilterExpression"))
         cur_ttl = current.get("expireAfterSeconds")
         if (
             cur_keys != wanted_keys
             or cur_unique != bool(unique)
-            or cur_partial != partial_filter
+            or cur_partial != _normalize_filter_expr(partial_filter)
             or cur_ttl != expire_after_seconds
         ):
             raise RuntimeError(

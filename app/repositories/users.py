@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from bson import ObjectId
-from pymongo import ReturnDocument
+from pymongo import DESCENDING, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from .base import (
@@ -42,6 +43,7 @@ class UserRepository:
             "createdAt": format_iso_utc(doc.get("createdAt")),
             "authProvider": doc.get("authProvider") or ("google" if doc.get("googleSub") and not doc.get("passwordHash") else "local"),
             "googleLinked": bool(doc.get("googleSub")),
+            "isTeamMember": bool(doc.get("isTeamMember", False)),
         }
         if doc.get("email"):
             payload["email"] = doc["email"]
@@ -74,6 +76,40 @@ class UserRepository:
 
     async def get_by_username(self, username: str) -> dict[str, Any] | None:
         return await self.collection.find_one({"username": username})
+
+    async def get_by_usernames(
+        self,
+        usernames: list[str],
+        *,
+        include_password_hash: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        """Batch-fetch user documents by username in a single MongoDB $in query."""
+        clean = [u for u in dict.fromkeys(usernames) if isinstance(u, str) and u]
+        if not clean:
+            return {}
+        projection = None if include_password_hash else {"passwordHash": 0}
+        cursor = self.collection.find({"username": {"$in": clean}}, projection)
+        return {doc["username"]: doc async for doc in cursor if doc.get("username")}
+
+    async def get_by_ids(
+        self,
+        user_ids: list[str | ObjectId],
+        *,
+        include_password_hash: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        """Batch-fetch user documents by ObjectId in a single MongoDB $in query."""
+        oids: list[ObjectId] = []
+        seen: set[ObjectId] = set()
+        for uid in user_ids:
+            oid = try_parse_object_id(uid)
+            if oid is not None and oid not in seen:
+                seen.add(oid)
+                oids.append(oid)
+        if not oids:
+            return {}
+        projection = None if include_password_hash else {"passwordHash": 0}
+        cursor = self.collection.find({"_id": {"$in": oids}}, projection)
+        return {str(doc["_id"]): doc async for doc in cursor if doc.get("_id") is not None}
 
     async def get_by_email(self, email: str) -> dict[str, Any] | None:
         norm = (email or "").strip().lower()
@@ -131,6 +167,7 @@ class UserRepository:
         google_sub: str | None = None,
         requested_account_type: str | None = None,
         authorized_by: str | None = None,
+        is_team_member: bool = False,
     ) -> dict[str, Any]:
         norm_role = role or "ROLE_VIEWER"
         if not norm_role.startswith("ROLE_"):
@@ -144,6 +181,8 @@ class UserRepository:
             "authProvider": auth_provider,
             "createdAt": now,
         }
+        if is_team_member and norm_role == "ROLE_ADMIN":
+            doc["isTeamMember"] = True
         if password_hash is not None:
             doc["passwordHash"] = password_hash
         if email is not None:
@@ -230,22 +269,27 @@ class UserRepository:
             return_document=ReturnDocument.AFTER,
         )
 
-    async def list_admin_requests(self, status: str | None = "ALL") -> list[dict[str, Any]]:
-        """List users with recorded Admin access requests, newest first."""
+    async def list_admin_requests(
+        self,
+        status: str | None = "ALL",
+        *,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """List users with recorded Admin access requests, newest first, filtered & sorted in MongoDB."""
         clean_status = (status or "ALL").strip().upper()
         if clean_status in {"PENDING", "APPROVED", "REJECTED"}:
             query: dict[str, Any] = {"adminRequestStatus": clean_status}
         else:
-            query = {"adminRequestStatus": {"$ne": None}}
-        items: list[dict[str, Any]] = []
-        async for doc in self.collection.find(query):
-            items.append(doc)
-        items.sort(
-            key=lambda d: str(d.get("adminRequestedAt") or d.get("createdAt") or ""),
-            reverse=True,
+            query = {"adminRequestStatus": {"$type": "string"}}
+
+        capped_limit = max(1, min(int(limit), 500))
+        cursor = (
+            self.collection.find(query, {"passwordHash": 0})
+            .sort([("adminRequestedAt", DESCENDING), ("createdAt", DESCENDING), ("_id", DESCENDING)])
+            .limit(capped_limit)
         )
         serialized: list[dict[str, Any]] = []
-        for doc in items:
+        async for doc in cursor:
             s = UserRepository.serialize_user(doc)
             if s is not None:
                 serialized.append(s)
@@ -295,25 +339,26 @@ class UserRepository:
         search: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        """List registered user accounts cleanly without password hashes."""
-        docs: list[dict[str, Any]] = []
-        async for doc in self.collection.find({}, {"passwordHash": 0}):
-            docs.append(doc)
-
-        clean_search = (search or "").strip().lower()
+        """List registered user accounts sorted & filtered in MongoDB without password hashes."""
+        clean_search = (search or "").strip()
+        query: dict[str, Any] = {}
         if clean_search:
-            docs = [
-                d
-                for d in docs
-                if clean_search in (d.get("username") or "").lower()
-                or clean_search in (d.get("email") or "").lower()
-                or clean_search in (d.get("fullName") or d.get("displayName") or "").lower()
+            pattern = {"$regex": re.escape(clean_search), "$options": "i"}
+            query["$or"] = [
+                {"username": pattern},
+                {"email": pattern},
+                {"fullName": pattern},
+                {"displayName": pattern},
             ]
 
-        docs.sort(key=lambda d: str(d.get("createdAt") or ""), reverse=True)
-        limited = docs[: max(1, min(int(limit), 250))]
+        capped_limit = max(1, min(int(limit), 250))
+        cursor = (
+            self.collection.find(query, {"passwordHash": 0})
+            .sort([("createdAt", DESCENDING), ("_id", DESCENDING)])
+            .limit(capped_limit)
+        )
         result: list[dict[str, Any]] = []
-        for doc in limited:
+        async for doc in cursor:
             s = UserRepository.serialize_user(doc)
             if s is not None:
                 result.append(s)
@@ -439,6 +484,24 @@ class UserRepository:
             return_document=ReturnDocument.AFTER,
         )
         return doc
+
+    async def grant_team_member(self, username: str) -> dict[str, Any] | None:
+        """Promote an existing active ROLE_ADMIN user to Movbee internal team member (CLI only)."""
+        clean = (username or "").strip()
+        if not clean:
+            raise ValueError("Username is required.")
+        target = await self.collection.find_one({"username": clean})
+        if target is None:
+            return None
+        if not bool(target.get("active", True)):
+            raise ValueError("Cannot grant team privileges to an inactive account.")
+        if target.get("role") != "ROLE_ADMIN":
+            raise ValueError("User must hold ROLE_ADMIN before receiving team privileges.")
+        return await self.collection.find_one_and_update(
+            {"_id": target["_id"]},
+            {"$set": {"isTeamMember": True, "updatedAt": utc_now()}},
+            return_document=ReturnDocument.AFTER,
+        )
 
     async def set_active(self, user_id: str | ObjectId, active: bool) -> dict[str, Any] | None:
         oid = parse_object_id(user_id)

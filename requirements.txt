@@ -11,3 +11,5 @@ websockets
 pymongo
 dnspython
 google-auth
+cryptography
+certifi

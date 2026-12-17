@@ -8,11 +8,14 @@ import hashlib
 import base64
 import json
 import math
+import asyncio
+import ipaddress
 import threading
 import anyio
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Dict, Set, List, Optional
+from typing import Any, Dict, List, Optional, Set
 import requests as http_requests
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, Depends, UploadFile, File, Form, Header, HTTPException, WebSocket, WebSocketDisconnect, Query, Body, Response
@@ -29,11 +32,13 @@ from pymongo import MongoClient
 from sqlalchemy.orm import make_transient_to_detached
 from sqlalchemy.orm.attributes import set_committed_value
 from .browser_control import BrowserControlPlane, build_browser_router
+from .init_runtime_indexes import ensure_runtime_indexes
 from .database import (
     engine,
     SessionLocal,
     Base,
     MONGO_CODEC_OPTIONS,
+    _mongo_client_kwargs,
     connect_to_mongo,
     close_mongo_connection,
     check_mongo_health,
@@ -44,6 +49,7 @@ from .database import (
 )
 from .repositories import (
     AdminAuthorizationRepository,
+    ChatMessageRepository,
     DuplicateResourceError,
     EmailVerificationRepository,
     GoogleDriveConnectionRepository,
@@ -57,9 +63,11 @@ from .repositories import (
     RoomMembershipRepository,
     RoomRepository,
     UserRepository,
+    VALID_CHAT_TYPES,
     VerificationRateLimitError,
     VideoRepository,
     format_iso_utc,
+    is_playable_video_doc,
     normalize_email,
     utc_now,
 )
@@ -82,22 +90,27 @@ from .services.google_drive_service import (
     DriveUpstreamError,
     DriveValidationError,
     build_google_drive_oauth_url,
+    classify_drive_video_metadata,
     consume_google_drive_oauth_state,
     exchange_drive_oauth_code,
     fetch_drive_small_text,
+    fetch_drive_thumbnail,
     get_drive_oauth_config,
     get_valid_user_drive_access_token,
+    has_disallowed_non_video_signature,
     list_drive_folder_videos,
     parse_and_validate_http_range,
     parse_drive_folder_input,
     parse_hls_master_variants,
     probe_drive_file_playback,
     revoke_google_drive_connection,
+    sign_oauth_user_cookie,
     sign_playback_cookie_token,
     sign_playback_stream_grant,
     stream_drive_file_range,
     validate_drive_file_id,
     verify_and_encrypt_gis_drive_token,
+    verify_oauth_user_cookie,
     verify_playback_cookie_token,
     verify_playback_stream_grant,
 )
@@ -107,11 +120,25 @@ browser_control_plane = BrowserControlPlane()
 
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI):
+    _require_production_jwt_secret()
     await browser_control_plane.start_worker_bridge()
     mongo_ok = await connect_to_mongo()
     mongo_db = get_mongo_database() if mongo_ok else None
     fastapi_app.state.mongo_db = mongo_db
     if mongo_db is not None:
+        try:
+            idx_summary = await ensure_runtime_indexes(mongo_db, raise_on_conflict=False)
+            if idx_summary:
+                created_cnt = sum(1 for v in idx_summary.values() if v == "created")
+                conflict_cnt = sum(1 for v in idx_summary.values() if v in {"conflict", "error"})
+                logger.info(
+                    "MongoDB runtime indexes verified (total=%d, created=%d, warnings=%d).",
+                    len(idx_summary),
+                    created_cnt,
+                    conflict_cnt,
+                )
+        except Exception as exc:
+            logger.warning("MongoDB runtime index verification encountered a warning: %s", exc)
         try:
             existing_user = await mongo_db["users"].find_one({}, {"_id": 1})
             if existing_user is None:
@@ -166,9 +193,10 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
 
 @app.exception_handler(Exception)
 async def general_exception_handler(request: Request, exc: Exception):
+    logger.exception("Unhandled server exception on %s", request.url.path)
     return JSONResponse(
         status_code=500,
-        content={"message": "An unexpected error occurred. Please try again.", "details": str(exc)},
+        content={"message": "An unexpected error occurred. Please try again."},
     )
 
 # Upload directory
@@ -179,8 +207,27 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 CACHE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "cache"))
 os.makedirs(CACHE_DIR, exist_ok=True)
 
-JWT_SECRET = os.getenv("JWT_SECRET", "SyncStreamSecretKeyMustBeAtLeast256BitsLongForHMACSHA256AlgorithmSyncStreamSecretKeyMustBeAtLeast256BitsLongForHMACSHA256Algorithm")
+_DEV_JWT_FALLBACK = "SyncStreamSecretKeyMustBeAtLeast256BitsLongForHMACSHA256AlgorithmSyncStreamSecretKeyMustBeAtLeast256BitsLongForHMACSHA256Algorithm"
+JWT_SECRET = os.getenv("JWT_SECRET", _DEV_JWT_FALLBACK)
 SECRET_KEY = JWT_SECRET.encode('utf-8') if isinstance(JWT_SECRET, str) else JWT_SECRET
+
+
+def _is_production_runtime() -> bool:
+    return (
+        os.getenv("RENDER", "").lower() == "true"
+        or os.getenv("ENVIRONMENT", "").lower() == "production"
+        or os.getenv("PRODUCTION", "").lower() == "true"
+    )
+
+
+def _require_production_jwt_secret() -> None:
+    if _is_production_runtime() and ((not JWT_SECRET) or JWT_SECRET == _DEV_JWT_FALLBACK or len(JWT_SECRET) < 32):
+        raise RuntimeError("A strong custom JWT_SECRET (>=32 chars) must be configured in production.")
+
+
+def _is_https_request(request: Request) -> bool:
+    fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[-1].strip().lower()
+    return fwd_proto == "https" or request.url.scheme == "https"
 
 def base64url_encode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b'=').decode('utf-8')
@@ -333,23 +380,47 @@ def db_session():
     finally:
         db.close()
 
+MAX_BCRYPT_PASSWORD_BYTES = 72
+
+
+def _validate_password_byte_limit(password: str, *, field_label: str = "Password") -> None:
+    if len((password or "").encode("utf-8")) > MAX_BCRYPT_PASSWORD_BYTES:
+        raise ValueError(f"{field_label} cannot exceed {MAX_BCRYPT_PASSWORD_BYTES} bytes.")
+
+
 # Password hashing using bcrypt
 def hash_password(password: str) -> str:
+    encoded = (password or "").encode("utf-8")
+    if len(encoded) > MAX_BCRYPT_PASSWORD_BYTES:
+        raise ValueError(f"Password cannot exceed {MAX_BCRYPT_PASSWORD_BYTES} bytes.")
     salt = bcrypt.gensalt()
-    return bcrypt.hashpw(password.encode('utf-8'), salt).decode('utf-8')
+    return bcrypt.hashpw(encoded, salt).decode("utf-8")
+
 
 def verify_password(plain_password: str, hashed_password: str | None) -> bool:
     if not plain_password or not hashed_password:
         return False
+    encoded = plain_password.encode("utf-8")
+    if len(encoded) > MAX_BCRYPT_PASSWORD_BYTES:
+        return False
     try:
-        return bcrypt.checkpw(plain_password.encode('utf-8'), hashed_password.encode('utf-8'))
+        return bcrypt.checkpw(encoded, hashed_password.encode("utf-8"))
     except Exception:
         return False
+
+
+async def hash_password_async(password: str) -> str:
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def verify_password_async(plain_password: str, hashed_password: str | None) -> bool:
+    return await asyncio.to_thread(verify_password, plain_password, hashed_password)
 
 # Stage 3A: User identity cache and MongoDB repository bridge (keeps SQLite rooms compatible
 # without auto-seeding credentials or writing MongoDB users into SQLite).
 _mongo_user_cache_lock = threading.Lock()
-_mongo_user_summary_cache: Dict[str, SimpleNamespace] = {}
+_MAX_USER_SUMMARY_CACHE_ENTRIES = 1024
+_mongo_user_summary_cache: OrderedDict[str, SimpleNamespace] = OrderedDict()
 _sync_mongo_client: Optional[MongoClient] = None
 _sync_mongo_db = None
 
@@ -363,7 +434,7 @@ def _api_user_id(user_doc: dict):
 
 
 def _cache_user_summary(user_doc: Optional[dict]) -> Optional[SimpleNamespace]:
-    """Cache lightweight public user summary for sync room-creator hydration."""
+    """Cache lightweight public user summary with bounded LRU eviction."""
     if not user_doc:
         return None
     summary = SimpleNamespace(
@@ -380,8 +451,25 @@ def _cache_user_summary(user_doc: Optional[dict]) -> Optional[SimpleNamespace]:
         keys.add(str(user_doc["legacyId"]))
     with _mongo_user_cache_lock:
         for key in keys:
+            if key in _mongo_user_summary_cache:
+                _mongo_user_summary_cache.move_to_end(key)
             _mongo_user_summary_cache[key] = summary
+        while len(_mongo_user_summary_cache) > _MAX_USER_SUMMARY_CACHE_ENTRIES:
+            _mongo_user_summary_cache.popitem(last=False)
     return summary
+
+
+def _evict_user_summary_cache(user_doc: Optional[dict]) -> None:
+    """Evict cached user entries after role or account state changes."""
+    if not user_doc:
+        return
+    keys = {str(user_doc.get("_id") or ""), f"u:{user_doc.get('username') or ''}"}
+    if user_doc.get("legacyId") is not None:
+        keys.add(str(user_doc["legacyId"]))
+    with _mongo_user_cache_lock:
+        for key in keys:
+            if key:
+                _mongo_user_summary_cache.pop(key, None)
 
 
 def _clear_user_summary_cache() -> None:
@@ -412,7 +500,7 @@ def _get_user_repo() -> UserRepository:
 
 
 def _get_sync_mongo_db():
-    """Lazy read-only PyMongo sync handle used only if sync SQLAlchemy room lookup hits a cold cache."""
+    """Lazy PyMongo sync handle configured cleanly from 2-tuple get_mongo_settings()."""
     global _sync_mongo_client, _sync_mongo_db
     mongo_db = get_mongo_database()
     if mongo_db is None or isinstance(mongo_db, dict):
@@ -420,14 +508,10 @@ def _get_sync_mongo_db():
     with _mongo_user_cache_lock:
         if _sync_mongo_db is not None:
             return _sync_mongo_db
-        uri, db_name, timeout_ms = get_mongo_settings()
+        uri, db_name = get_mongo_settings()
         if not uri:
             return None
-        _sync_mongo_client = MongoClient(
-            uri,
-            serverSelectionTimeoutMS=timeout_ms,
-            connectTimeoutMS=timeout_ms,
-        )
+        _sync_mongo_client = MongoClient(uri, **_mongo_client_kwargs(uri))
         _sync_mongo_db = _sync_mongo_client.get_database(db_name, codec_options=MONGO_CODEC_OPTIONS)
         return _sync_mongo_db
 
@@ -438,6 +522,8 @@ def _resolve_creator_from_mongo_sync(creator_id) -> Optional[SimpleNamespace]:
     key = str(creator_id)
     with _mongo_user_cache_lock:
         cached = _mongo_user_summary_cache.get(key)
+        if cached is not None:
+            _mongo_user_summary_cache.move_to_end(key)
     if cached is not None:
         return cached
 
@@ -485,7 +571,53 @@ locations_db = room_locations_db  # Compatibility alias for existing test cleanu
 drive_cache_db: Dict[str, dict] = {}
 _cache_lock = threading.Lock()
 viewer_ready_db: Dict[str, Dict[str, float]] = {}
-room_playback_runtime: Dict[str, dict] = {}  # room_code -> {playbackRate, provider, fileId, sessionId, updatedAtMs}
+room_playback_runtime: Dict[str, dict] = {}  # room_code -> {playbackRate, provider, fileId, sessionId, updatedAtMs, syncSeq}
+_sync_seq_counters: Dict[str, int] = {}
+
+
+def _next_sync_seq(room_code: str) -> int:
+    next_val = int(_sync_seq_counters.get(room_code, 0)) + 1
+    _sync_seq_counters[room_code] = next_val
+    return next_val
+
+
+def _parse_finite_float(
+    raw_value: Any,
+    *,
+    default: float = 0.0,
+    min_val: Optional[float] = None,
+    max_val: Optional[float] = None,
+    strict: bool = False,
+) -> float:
+    """Parse an untrusted numeric payload value, rejecting booleans, NaN, and Inf."""
+    if raw_value is None or raw_value == "":
+        val = float(default)
+    elif isinstance(raw_value, bool):
+        if strict:
+            raise ValueError("Invalid boolean value for numeric field")
+        val = float(default)
+    else:
+        val = float(raw_value)
+        if not math.isfinite(val):
+            raise ValueError("Numeric field must be finite")
+    if min_val is not None:
+        val = max(float(min_val), val)
+    if max_val is not None:
+        val = min(float(max_val), val)
+    return val
+
+
+def _parse_finite_int(raw_value: Any) -> Optional[int]:
+    """Parse an optional integer timestamp safely without raising on malformed client inputs."""
+    if raw_value is None or raw_value == "" or isinstance(raw_value, bool):
+        return None
+    try:
+        num = float(raw_value)
+        if not math.isfinite(num):
+            return None
+        return int(num)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _clear_user_room_location(room_code: str, username: str) -> bool:
@@ -580,8 +712,8 @@ def _validate_registration_inputs(
     if not norm_email or len(norm_email) > 254 or not EMAIL_VALIDATION_RE.match(norm_email) or ".." in norm_email:
         raise ValueError("Please enter a valid email address.")
 
-    if not password or len(password) < 8 or len(password) > 128:
-        raise ValueError("Password must be between 8 and 128 characters.")
+    if not password or len(password) < 8 or len(password) > 128 or len(password.encode("utf-8")) > MAX_BCRYPT_PASSWORD_BYTES:
+        raise ValueError("Password must be between 8 and 72 bytes.")
     if not any(ch.isupper() for ch in password) or not any(ch.islower() for ch in password) or not any(ch.isdigit() for ch in password):
         raise ValueError("Password must include uppercase, lowercase, and numeric characters.")
 
@@ -591,10 +723,105 @@ def _validate_registration_inputs(
     return clean_username, norm_email, clean_full_name
 
 
+class SlidingWindowRateLimiter:
+    """Thread-safe bounded sliding-window rate limiter for auth and room password checks."""
+
+    def __init__(self, *, max_attempts: int, window_seconds: int, max_keys: int = 4096) -> None:
+        self.max_attempts = max(1, int(max_attempts))
+        self.window_seconds = max(1, int(window_seconds))
+        self.max_keys = max(100, int(max_keys))
+        self._lock = threading.Lock()
+        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
+
+    def check(self, key: str) -> int:
+        """Return 0 if allowed, or retry_after_seconds (>0) if limit reached."""
+        if not key:
+            return 0
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            dq = self._buckets.get(key)
+            if dq is None:
+                return 0
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if not dq:
+                self._buckets.pop(key, None)
+                return 0
+            self._buckets.move_to_end(key)
+            if len(dq) >= self.max_attempts:
+                return max(1, int(math.ceil(dq[0] + self.window_seconds - now)))
+            return 0
+
+    def record_failure(self, key: str) -> int:
+        """Record a failed attempt and return current retry_after_seconds if limit reached."""
+        if not key:
+            return 0
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            dq = self._buckets.get(key)
+            if dq is None:
+                while len(self._buckets) >= self.max_keys:
+                    self._buckets.popitem(last=False)
+                dq = deque()
+                self._buckets[key] = dq
+            else:
+                self._buckets.move_to_end(key)
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            dq.append(now)
+            if len(dq) >= self.max_attempts:
+                return max(1, int(math.ceil(dq[0] + self.window_seconds - now)))
+            return 0
+
+    def reset(self, key: str) -> None:
+        if not key:
+            return
+        with self._lock:
+            self._buckets.pop(key, None)
+
+
+_login_rate_limiter = SlidingWindowRateLimiter(max_attempts=10, window_seconds=300)
+_login_ip_flood_limiter = SlidingWindowRateLimiter(max_attempts=60, window_seconds=300)
+_verify_rate_limiter = SlidingWindowRateLimiter(max_attempts=10, window_seconds=600)
+_verify_ip_flood_limiter = SlidingWindowRateLimiter(max_attempts=60, window_seconds=600)
+_link_rate_limiter = SlidingWindowRateLimiter(max_attempts=8, window_seconds=300)
+_link_ip_flood_limiter = SlidingWindowRateLimiter(max_attempts=50, window_seconds=300)
+_room_join_rate_limiter = SlidingWindowRateLimiter(max_attempts=10, window_seconds=300)
+
+
+def reset_security_rate_limiters() -> None:
+    for lim in (
+        _login_rate_limiter,
+        _login_ip_flood_limiter,
+        _verify_rate_limiter,
+        _verify_ip_flood_limiter,
+        _link_rate_limiter,
+        _link_ip_flood_limiter,
+        _room_join_rate_limiter,
+    ):
+        lim._buckets.clear()
+
+
 def _extract_client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
+    """Resolve client IP without trusting client-spoofed leftmost X-Forwarded-For values."""
+    trust_proxy = (
+        os.getenv("TRUST_PROXY_HEADERS", "").lower() == "true"
+        or os.getenv("RENDER", "").lower() == "true"
+    )
+    if trust_proxy:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded:
+            for candidate in reversed(forwarded.split(",")):
+                clean = candidate.strip()
+                if not clean:
+                    continue
+                try:
+                    ipaddress.ip_address(clean)
+                    return clean
+                except ValueError:
+                    continue
     return request.client.host if request.client else ""
 
 
@@ -746,11 +973,15 @@ def _compute_live_playback_snapshot(room_doc: dict, now_ms: Optional[int] = None
         "currentTime": max(0.0, float(live_time)),
         "playbackRate": pb_rate,
         "updatedAtMs": ts_ms,
+        "syncSeq": int(runtime.get("syncSeq", 0) or 0),
         "provider": runtime.get("provider"),
         "fileId": runtime.get("fileId"),
         "controllerUsername": runtime.get("controllerUsername"),
         "lastUpdatedById": str(playback.get("lastUpdatedById") or room_doc.get("creatorId") or ""),
     }
+
+
+_UNSET = object()
 
 
 async def serialize_room_async(
@@ -760,30 +991,34 @@ async def serialize_room_async(
     include_playback_state: bool = False,
     viewer_username: Optional[str] = None,
     viewer_user_id: Optional[str] = None,
+    preloaded_video: Any = _UNSET,
+    preloaded_creator: Any = _UNSET,
 ) -> Optional[dict]:
-    """Serialize a MongoDB room document with hybrid SQLite/Mongo video and creator compatibility."""
+    """Serialize a MongoDB room document cleanly from MongoDB collections."""
     if not room_doc:
         return None
     if mongo_db is None:
         mongo_db = get_mongo_database()
 
     current_video_doc = None
-    current_video_payload = None
-    if room_doc.get("currentVideoId") is not None and mongo_db is not None:
+    if preloaded_video is not _UNSET:
+        current_video_doc = preloaded_video
+    elif room_doc.get("currentVideoId") is not None and mongo_db is not None:
         current_video_doc = await VideoRepository(mongo_db).get_by_id(room_doc["currentVideoId"])
-    elif room_doc.get("currentVideoLegacyId") is not None:
-        with db_session() as db:
-            legacy_vid = db.query(models.Video).filter_by(id=int(room_doc["currentVideoLegacyId"])).first()
-            current_video_payload = serialize_video(legacy_vid)
+    elif room_doc.get("currentVideoLegacyId") is not None and mongo_db is not None:
+        current_video_doc = await VideoRepository(mongo_db).get_by_legacy_id(
+            int(room_doc["currentVideoLegacyId"])
+        )
 
     creator_doc = None
-    if mongo_db is not None and room_doc.get("creatorId") is not None:
+    if preloaded_creator is not _UNSET:
+        creator_doc = preloaded_creator
+    elif mongo_db is not None and room_doc.get("creatorId") is not None:
         creator_doc = await UserRepository(mongo_db).get_by_id(room_doc["creatorId"])
 
     payload = RoomRepository.serialize_room(
         room_doc,
         current_video_doc=current_video_doc,
-        current_video_payload=current_video_payload,
         creator_doc=creator_doc,
         include_playback_state=include_playback_state,
     )
@@ -793,6 +1028,9 @@ async def serialize_room_async(
         payload["playbackState"]["currentTime"] = live["currentTime"]
         payload["playbackState"]["playbackRate"] = live["playbackRate"]
         payload["playbackState"]["serverTimestamp"] = live["updatedAtMs"]
+        payload["playbackState"]["syncSeq"] = live["syncSeq"]
+        if live.get("controllerUsername"):
+            payload["playbackState"]["controllerUsername"] = live["controllerUsername"]
     if payload is not None and creator_doc is not None and creator_doc.get("legacyId") is not None:
         payload["creator"]["id"] = int(creator_doc["legacyId"])
 
@@ -846,6 +1084,7 @@ async def get_current_user(authorization: Optional[str] = Header(None)):
             "mongoId": str(user_doc["_id"]),
             "username": user_doc["username"],
             "role": user_doc.get("role") or "ROLE_VIEWER",
+            "isTeamMember": bool(user_doc.get("isTeamMember", False)),
         }
     except HTTPException:
         raise
@@ -877,8 +1116,28 @@ async def require_admin(user: dict = Depends(get_current_user)) -> dict:
     return user
 
 
+async def require_team_member(user: dict = Depends(get_current_user)) -> dict:
+    if user.get("role") != "ROLE_ADMIN" or not bool(user.get("isTeamMember", False)):
+        raise HTTPException(status_code=403, detail="Movbee internal team privileges required")
+    return user
+
+
+async def _get_accessible_room_codes_for_user(mongo_db, user: dict) -> set[str]:
+    room_codes = await RoomMembershipRepository(mongo_db).get_user_active_room_codes(user["username"])
+    owned_rooms = await RoomRepository(mongo_db).list_rooms(active_only=True)
+    for r in owned_rooms:
+        if RoomRepository.is_creator(r, user["mongoId"]) and r.get("code"):
+            room_codes.add(str(r["code"]).upper())
+    return room_codes
+
+
 # ── MongoDB Async Room Authorization Helpers (Stage 3B.1 REST endpoints) ──────
-async def ensure_room_membership_async(room_code: str, username: str) -> dict:
+async def ensure_room_membership_async(
+    room_code: str,
+    username: str,
+    *,
+    verified_user_id: Optional[str] = None,
+) -> dict:
     mongo_db = get_mongo_database()
     if mongo_db is None:
         raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
@@ -889,11 +1148,14 @@ async def ensure_room_membership_async(room_code: str, username: str) -> dict:
     if not bool(room_doc.get("active", True)):
         raise HTTPException(status_code=410, detail="Room session has ended")
 
-    user_doc = await UserRepository(mongo_db).get_by_username(username)
-    if not user_doc or not bool(user_doc.get("active", True)):
-        raise HTTPException(status_code=401, detail="User not found or inactive")
+    check_user_ref: Any = verified_user_id
+    if check_user_ref is None:
+        user_doc = await UserRepository(mongo_db).get_by_username(username)
+        if not user_doc or not bool(user_doc.get("active", True)):
+            raise HTTPException(status_code=401, detail="User not found or inactive")
+        check_user_ref = user_doc["_id"]
 
-    if RoomRepository.is_creator(room_doc, user_doc["_id"]):
+    if RoomRepository.is_creator(room_doc, check_user_ref):
         return room_doc
 
     is_member = await RoomMembershipRepository(mongo_db).is_active_member(
@@ -945,30 +1207,25 @@ async def require_room_controller_async(room_code: str, user: dict) -> dict:
 
 
 async def require_room_permission_manager_async(room_code: str, user: dict) -> dict:
-    """Only the room owner or an application Administrator can grant or revoke Full Access."""
+    """Only the room owner can grant or revoke Full Access."""
+    return await require_room_creator_async(room_code, user)
+
+
+async def require_room_participant_remover_async(room_code: str, user: dict) -> tuple[dict, bool]:
+    """Allow room owner OR an active Full Access member explicitly granted participant management."""
+    room_doc = await ensure_room_membership_async(room_code, user["username"])
+    is_owner = RoomRepository.is_creator(room_doc, user["mongoId"])
+    if is_owner:
+        return room_doc, True
     mongo_db = get_mongo_database()
-    if mongo_db is None:
-        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
-
-    room_doc = await RoomRepository(mongo_db).get_by_code(room_code)
-    if not room_doc:
-        raise HTTPException(status_code=404, detail="Room not found")
-    if not bool(room_doc.get("active", True)):
-        raise HTTPException(status_code=410, detail="Room session has ended")
-
-    user_doc = await UserRepository(mongo_db).get_by_username(user["username"])
-    if not user_doc or not bool(user_doc.get("active", True)):
-        raise HTTPException(status_code=401, detail="User not found or inactive")
-
-    mongo_id = user.get("mongoId") or str(user_doc["_id"])
-    is_owner = RoomRepository.is_creator(room_doc, mongo_id)
-    is_admin_role = (user_doc.get("role") or "") == "ROLE_ADMIN"
-    if not is_owner and not is_admin_role:
-        raise HTTPException(
-            status_code=403,
-            detail="Only the room owner or an Admin can update room permissions.",
-        )
-    return room_doc
+    if mongo_db is not None and await RoomMembershipRepository(mongo_db).can_manage_participants(
+        room_code=room_code, username=user["username"]
+    ):
+        return room_doc, False
+    raise HTTPException(
+        status_code=403,
+        detail="Only the room owner or an authorized Full Access member can remove participants.",
+    )
 
 
 async def has_room_full_access_async(room_code: str, username: str) -> bool:
@@ -1080,7 +1337,7 @@ async def register(req: RegisterRequest, request: Request):
             content={"message": str(exc), "retryAfter": exc.retry_after_seconds},
         )
 
-    hashed = hash_password(req.password)
+    hashed = await hash_password_async(req.password)
     try:
         if pending_same_user:
             user_doc = await repo.update_pending_registration(
@@ -1129,13 +1386,17 @@ async def register(req: RegisterRequest, request: Request):
         )
 
     await ver_repo.mark_delivered(ver_doc["_id"])
+    has_invite = False
+    if requested_type == "ADMIN":
+        has_invite = (await AdminAuthorizationRepository(mongo_db).get_valid_pending_for_email(norm_email)) is not None
+    pending_status = "PENDING" if (requested_type == "ADMIN" and not has_invite) else None
     return {
         "requiresVerification": True,
         "email": norm_email,
         "username": clean_username,
         "fullName": user_doc.get("fullName"),
         "accountType": requested_type,
-        "adminRequestStatus": None,
+        "adminRequestStatus": pending_status,
         "expiresInSeconds": EmailVerificationRepository.PIN_TTL_SECONDS,
         "resendCooldownSeconds": EmailVerificationRepository.RESEND_COOLDOWN_SECONDS,
         "message": "Enter the verification code sent to your email.",
@@ -1143,10 +1404,20 @@ async def register(req: RegisterRequest, request: Request):
 
 
 @app.post("/api/auth/verify-email")
-async def verify_email_pin(req: VerifyEmailRequest):
+async def verify_email_pin(req: VerifyEmailRequest, request: Request):
     norm_email = normalize_email(req.email)
     if not norm_email or not EMAIL_VALIDATION_RE.match(norm_email):
         return JSONResponse(status_code=400, content={"message": "Please provide a valid email address."})
+
+    client_ip = _extract_client_ip(request)
+    rate_key = f"{client_ip}:{norm_email}"
+    retry_after = max(_verify_rate_limiter.check(rate_key), _verify_ip_flood_limiter.check(client_ip))
+    if retry_after > 0:
+        return JSONResponse(
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+            content={"verified": False, "message": "Too many verification attempts. Please wait and try again."},
+        )
 
     mongo_db = get_mongo_database()
     if mongo_db is None:
@@ -1155,6 +1426,8 @@ async def verify_email_pin(req: VerifyEmailRequest):
     ver_repo = EmailVerificationRepository(mongo_db)
     outcome = await ver_repo.verify_pin(email=norm_email, pin=req.pin, secret=JWT_SECRET)
     if not outcome.ok:
+        _verify_rate_limiter.record_failure(rate_key)
+        _verify_ip_flood_limiter.record_failure(client_ip)
         return JSONResponse(
             status_code=400,
             content={
@@ -1165,17 +1438,30 @@ async def verify_email_pin(req: VerifyEmailRequest):
             },
         )
 
+    _verify_rate_limiter.reset(rate_key)
     repo = UserRepository(mongo_db)
     user_doc = await repo.get_by_id(outcome.user_id) if outcome.user_id else await repo.get_by_email(norm_email)
     if not user_doc:
         return JSONResponse(status_code=400, content={"verified": False, "message": "Account not found."})
 
     requested_type = (user_doc.get("requestedAccountType") or "VIEWER").upper()
-    granted_role = "ROLE_ADMIN" if requested_type == "ADMIN" else None
+    granted_role = None
+    authorized_by = None
+    invite_doc = None
+    if requested_type == "ADMIN":
+        invite_doc = await AdminAuthorizationRepository(mongo_db).consume_pending_for_email(
+            email=norm_email,
+            accepted_by_user_id=user_doc["_id"],
+            accepted_username=user_doc["username"],
+        )
+        if invite_doc is not None:
+            granted_role = "ROLE_ADMIN"
+            authorized_by = invite_doc.get("invitedByUsername") or "invite"
 
     verified_user = await repo.mark_email_verified(
         user_doc["_id"],
         granted_role=granted_role,
+        authorized_by=authorized_by,
     )
     if not verified_user:
         return JSONResponse(status_code=400, content={"verified": False, "message": "Unable to activate account."})
@@ -1189,17 +1475,31 @@ async def verify_email_pin(req: VerifyEmailRequest):
             target_username=verified_user["username"],
             target_email=norm_email,
             permission_level="ROLE_ADMIN",
-            summary=f"{verified_user['username']} registered an Admin account.",
+            summary=f"{verified_user['username']} activated invited Admin account (invited by {authorized_by}).",
+        )
+    elif requested_type == "ADMIN" and (verified_user.get("role") or "ROLE_USER") != "ROLE_ADMIN":
+        verified_user = await repo.request_admin_access(verified_user["_id"]) or verified_user
+        await PermissionAuditRepository(mongo_db).record_event(
+            event_type="ADMIN_ACCESS_REQUESTED",
+            actor_username=verified_user["username"],
+            actor_user_id=verified_user["_id"],
+            target_user_id=verified_user["_id"],
+            target_username=verified_user["username"],
+            target_email=norm_email,
+            permission_level="PENDING",
+            summary=f"{verified_user['username']} requested Admin access upon email verification.",
         )
 
     _cache_user_summary(verified_user)
     final_role = verified_user.get("role") or "ROLE_USER"
     effective_type = "ADMIN" if final_role == "ROLE_ADMIN" else "VIEWER"
-    msg = (
-        "Your Admin account has been created successfully."
-        if final_role == "ROLE_ADMIN"
-        else "Your account has been created successfully."
-    )
+    admin_req_status = verified_user.get("adminRequestStatus")
+    if final_role == "ROLE_ADMIN":
+        msg = "Your Admin account has been created successfully."
+    elif requested_type == "ADMIN" and admin_req_status == "PENDING":
+        msg = "Email verified. Standard Viewer access is active while your Admin request awaits administrator approval."
+    else:
+        msg = "Your account has been created successfully."
 
     return {
         "verified": True,
@@ -1208,8 +1508,9 @@ async def verify_email_pin(req: VerifyEmailRequest):
         "fullName": verified_user.get("fullName"),
         "email": norm_email,
         "role": final_role,
+        "isTeamMember": bool(verified_user.get("isTeamMember", False)),
         "accountType": effective_type,
-        "adminRequestStatus": None,
+        "adminRequestStatus": admin_req_status,
     }
 
 
@@ -1276,15 +1577,29 @@ async def resend_verification_pin(req: ResendVerificationRequest, request: Reque
 
 
 @app.post("/api/auth/login")
-async def login(req: LoginRequest):
+async def login(req: LoginRequest, request: Request):
     identifier = (req.identifier or req.username or req.email or "").strip()
     if not identifier or not req.password:
         raise HTTPException(status_code=401, detail="Incorrect email or password. Please try again.")
 
+    client_ip = _extract_client_ip(request)
+    rate_key = f"{client_ip}:{identifier.lower()}"
+    retry_after = max(_login_rate_limiter.check(rate_key), _login_ip_flood_limiter.check(client_ip))
+    if retry_after > 0:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed login attempts. Please wait before trying again.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     repo = _get_user_repo()
     user_doc = await repo.get_by_username_or_email(identifier)
-    if not user_doc or not verify_password(req.password, user_doc.get("passwordHash")):
+    if not user_doc or not await verify_password_async(req.password, user_doc.get("passwordHash")):
+        _login_rate_limiter.record_failure(rate_key)
+        _login_ip_flood_limiter.record_failure(client_ip)
         raise HTTPException(status_code=401, detail="Incorrect email or password. Please try again.")
+
+    _login_rate_limiter.reset(rate_key)
 
     if user_doc.get("emailVerified") is False:
         return JSONResponse(
@@ -1315,8 +1630,9 @@ async def login(req: LoginRequest):
         "username": user_doc["username"],
         "fullName": user_doc.get("fullName") or user_doc.get("displayName"),
         "role": actual_role,
+        "isTeamMember": bool(user_doc.get("isTeamMember", False)),
         "requestedAccountType": user_doc.get("requestedAccountType") or ("ADMIN" if actual_role == "ROLE_ADMIN" else "VIEWER"),
-        "adminRequestStatus": None,
+        "adminRequestStatus": user_doc.get("adminRequestStatus"),
     }
 
 
@@ -1372,6 +1688,7 @@ async def google_sign_in(req: GoogleAuthRequest):
             "username": by_sub["username"],
             "fullName": by_sub.get("fullName") or by_sub.get("displayName"),
             "role": actual_role,
+            "isTeamMember": bool(by_sub.get("isTeamMember", False)),
             "requestedAccountType": by_sub.get("requestedAccountType") or ("ADMIN" if actual_role == "ROLE_ADMIN" else "VIEWER"),
             "adminRequestStatus": None,
             "isNewUser": False,
@@ -1421,9 +1738,8 @@ async def google_sign_in(req: GoogleAuthRequest):
         )
 
     effective_account_type = requested_type or "VIEWER"
-    target_role = "ROLE_ADMIN" if effective_account_type == "ADMIN" else "ROLE_USER"
 
-    # Case A: Brand new Google user -> assign selected registration role directly
+    # Case A: Brand new Google user -> always start as ROLE_USER unless a valid pending Admin invite is consumed.
     import secrets as _secrets
 
     base_name = _build_google_username_base(identity.email, identity.name)
@@ -1436,7 +1752,7 @@ async def google_sign_in(req: GoogleAuthRequest):
             created_user = await repo.create_user(
                 username=candidate,
                 password_hash=None,
-                role=target_role,
+                role="ROLE_USER",
                 active=True,
                 email=identity.email,
                 email_verified=True,
@@ -1456,17 +1772,44 @@ async def google_sign_in(req: GoogleAuthRequest):
     if created_user is None:
         raise HTTPException(status_code=409, detail="Could not create a unique username. Please try again.")
 
-    if created_user.get("role") == "ROLE_ADMIN":
-        await audit_repo.record_event(
-            event_type="ADMIN_REGISTERED_GOOGLE",
-            actor_username=created_user["username"],
-            actor_user_id=created_user["_id"],
-            target_user_id=created_user["_id"],
-            target_username=created_user["username"],
-            target_email=identity.email,
-            permission_level="ROLE_ADMIN",
-            summary=f"{created_user['username']} registered an Admin account with Google.",
+    if effective_account_type == "ADMIN" and (created_user.get("role") or "ROLE_USER") != "ROLE_ADMIN":
+        invite_doc = await AdminAuthorizationRepository(mongo_db).consume_pending_for_email(
+            email=identity.email,
+            accepted_by_user_id=created_user["_id"],
+            accepted_username=created_user["username"],
         )
+        if invite_doc is not None:
+            inviter_name = invite_doc.get("invitedByUsername") or "invite"
+            created_user = (
+                await repo.grant_admin_role(
+                    created_user["_id"],
+                    granted_by_id=invite_doc["invitedByUserId"],
+                    granted_by_username=inviter_name,
+                )
+                or created_user
+            )
+            await audit_repo.record_event(
+                event_type="ADMIN_REGISTERED_GOOGLE",
+                actor_username=created_user["username"],
+                actor_user_id=created_user["_id"],
+                target_user_id=created_user["_id"],
+                target_username=created_user["username"],
+                target_email=identity.email,
+                permission_level="ROLE_ADMIN",
+                summary=f"{created_user['username']} activated invited Admin account with Google (invited by {inviter_name}).",
+            )
+        else:
+            created_user = await repo.request_admin_access(created_user["_id"]) or created_user
+            await audit_repo.record_event(
+                event_type="ADMIN_ACCESS_REQUESTED",
+                actor_username=created_user["username"],
+                actor_user_id=created_user["_id"],
+                target_user_id=created_user["_id"],
+                target_username=created_user["username"],
+                target_email=identity.email,
+                permission_level="PENDING",
+                summary=f"{created_user['username']} requested Admin access via Google Sign-In.",
+            )
 
     _cache_user_summary(created_user)
     token = create_jwt(created_user["username"])
@@ -1476,20 +1819,32 @@ async def google_sign_in(req: GoogleAuthRequest):
         "username": created_user["username"],
         "fullName": created_user.get("fullName") or created_user.get("displayName"),
         "role": created_user.get("role") or "ROLE_USER",
+        "isTeamMember": bool(created_user.get("isTeamMember", False)),
         "requestedAccountType": created_user.get("requestedAccountType") or "VIEWER",
-        "adminRequestStatus": None,
+        "adminRequestStatus": created_user.get("adminRequestStatus"),
         "isNewUser": True,
     }
 
 
 @app.post("/api/auth/google/link")
-async def link_google_account(req: GoogleLinkRequest):
+async def link_google_account(req: GoogleLinkRequest, request: Request):
     if not req.password:
         raise HTTPException(status_code=401, detail="Password is required to connect your account.")
     try:
         claims = verify_google_link_token(req.linkToken)
     except ValueError as exc:
         raise HTTPException(status_code=401, detail=str(exc))
+
+    client_ip = _extract_client_ip(request)
+    link_uid = str(claims.get("uid") or "")
+    rate_key = f"{client_ip}:{link_uid}"
+    retry_after = max(_link_rate_limiter.check(rate_key), _link_ip_flood_limiter.check(client_ip))
+    if retry_after > 0:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many password attempts while linking Google Sign-In. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
 
     requested_type = claims.get("accountType")
     if requested_type is None and req.accountType is not None:
@@ -1502,7 +1857,7 @@ async def link_google_account(req: GoogleLinkRequest):
     if mongo_db is None:
         raise HTTPException(status_code=503, detail="Database is unavailable")
     repo = UserRepository(mongo_db)
-    user_doc = await repo.get_by_id(claims.get("uid", ""))
+    user_doc = await repo.get_by_id(link_uid)
     if not user_doc:
         raise HTTPException(status_code=401, detail="Account not found.")
     if not bool(user_doc.get("active", True)):
@@ -1512,8 +1867,12 @@ async def link_google_account(req: GoogleLinkRequest):
     if normalize_email(user_doc.get("email") or "") != normalize_email(claims.get("email") or ""):
         raise HTTPException(status_code=401, detail="Account email mismatch.")
 
-    if not verify_password(req.password, user_doc.get("passwordHash")):
+    if not await verify_password_async(req.password, user_doc.get("passwordHash")):
+        _link_rate_limiter.record_failure(rate_key)
+        _link_ip_flood_limiter.record_failure(client_ip)
         raise HTTPException(status_code=401, detail="Incorrect Movbee password. Please try again.")
+
+    _link_rate_limiter.reset(rate_key)
 
     actual_role = user_doc.get("role") or "ROLE_VIEWER"
     if requested_type is None and _normalize_requested_login_role(req.expectedRole) == "ADMIN" and actual_role != "ROLE_ADMIN":
@@ -1549,6 +1908,7 @@ async def link_google_account(req: GoogleLinkRequest):
         "username": linked_user["username"],
         "fullName": linked_user.get("fullName") or linked_user.get("displayName"),
         "role": final_role,
+        "isTeamMember": bool(linked_user.get("isTeamMember", False)),
         "requestedAccountType": linked_user.get("requestedAccountType") or ("ADMIN" if final_role == "ROLE_ADMIN" else "VIEWER"),
         "adminRequestStatus": None,
     }
@@ -1574,7 +1934,7 @@ async def get_admin_status(user: dict = Depends(require_admin)):
 @app.get("/api/admin/users")
 async def list_registered_users(
     search: Optional[str] = Query(None),
-    user: dict = Depends(require_admin),
+    user: dict = Depends(require_team_member),
 ):
     mongo_db = get_mongo_database()
     if mongo_db is None:
@@ -1586,7 +1946,7 @@ async def list_registered_users(
 @app.post("/api/admin/users/{user_id}/authorize-admin")
 async def authorize_existing_user_as_admin(
     user_id: str,
-    user: dict = Depends(require_admin),
+    user: dict = Depends(require_team_member),
 ):
     mongo_db = get_mongo_database()
     if mongo_db is None:
@@ -1619,8 +1979,92 @@ async def authorize_existing_user_as_admin(
     return {"user": UserRepository.serialize_user(updated)}
 
 
+@app.get("/api/admin/requests")
+async def list_admin_access_requests(
+    status: Optional[str] = Query("PENDING"),
+    user: dict = Depends(require_team_member),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+    requests_list = await UserRepository(mongo_db).list_admin_requests(status=status)
+    return {"requests": requests_list}
+
+
+@app.post("/api/admin/requests/{user_id}/approve")
+async def approve_admin_access_request(
+    user_id: str,
+    user: dict = Depends(require_team_member),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+    try:
+        updated = await UserRepository(mongo_db).review_admin_request(
+            user_id,
+            approve=True,
+            reviewer_id=user["mongoId"],
+            reviewer_username=user["username"],
+        )
+    except InvalidIdentifierError:
+        raise HTTPException(status_code=400, detail="Invalid user identifier")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if updated is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    _cache_user_summary(updated)
+    await PermissionAuditRepository(mongo_db).record_event(
+        event_type="ADMIN_REQUEST_APPROVED",
+        actor_username=user["username"],
+        actor_user_id=user["mongoId"],
+        target_user_id=updated["_id"],
+        target_username=updated["username"],
+        target_email=updated.get("email"),
+        permission_level="ROLE_ADMIN",
+        summary=f"{user['username']} approved Admin access request for {updated['username']}.",
+    )
+    return {"user": UserRepository.serialize_user(updated)}
+
+
+@app.post("/api/admin/requests/{user_id}/reject")
+async def reject_admin_access_request(
+    user_id: str,
+    user: dict = Depends(require_team_member),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+    try:
+        updated = await UserRepository(mongo_db).review_admin_request(
+            user_id,
+            approve=False,
+            reviewer_id=user["mongoId"],
+            reviewer_username=user["username"],
+        )
+    except InvalidIdentifierError:
+        raise HTTPException(status_code=400, detail="Invalid user identifier")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if updated is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    _cache_user_summary(updated)
+    await PermissionAuditRepository(mongo_db).record_event(
+        event_type="ADMIN_REQUEST_REJECTED",
+        actor_username=user["username"],
+        actor_user_id=user["mongoId"],
+        target_user_id=updated["_id"],
+        target_username=updated["username"],
+        target_email=updated.get("email"),
+        permission_level="REJECTED",
+        summary=f"{user['username']} rejected Admin access request for {updated['username']}.",
+    )
+    return {"user": UserRepository.serialize_user(updated)}
+
+
 @app.get("/api/admin/authorizations")
-async def list_admin_authorizations(user: dict = Depends(require_admin)):
+async def list_admin_authorizations(user: dict = Depends(require_team_member)):
     mongo_db = get_mongo_database()
     if mongo_db is None:
         raise HTTPException(status_code=503, detail="Database is unavailable")
@@ -1631,7 +2075,7 @@ async def list_admin_authorizations(user: dict = Depends(require_admin)):
 @app.post("/api/admin/authorizations")
 async def create_admin_authorization(
     req: AdminAuthorizationCreateRequest,
-    user: dict = Depends(require_admin),
+    user: dict = Depends(require_team_member),
 ):
     norm_email = normalize_email(req.email)
     if not norm_email or len(norm_email) > 254 or not EMAIL_VALIDATION_RE.match(norm_email) or ".." in norm_email:
@@ -1661,7 +2105,7 @@ async def create_admin_authorization(
 @app.delete("/api/admin/authorizations/{auth_id}")
 async def revoke_admin_authorization(
     auth_id: str,
-    user: dict = Depends(require_admin),
+    user: dict = Depends(require_team_member),
 ):
     mongo_db = get_mongo_database()
     if mongo_db is None:
@@ -1685,13 +2129,67 @@ async def revoke_admin_authorization(
 @app.get("/api/admin/permission-history")
 async def get_permission_history(
     roomCode: Optional[str] = Query(None),
-    user: dict = Depends(require_admin),
+    user: dict = Depends(get_current_user),
 ):
     mongo_db = get_mongo_database()
     if mongo_db is None:
         raise HTTPException(status_code=503, detail="Database is unavailable")
-    events = await PermissionAuditRepository(mongo_db).list_recent(room_code=roomCode)
+    norm_room = roomCode.strip().upper() if roomCode and roomCode.strip() else None
+    is_team = user.get("role") == "ROLE_ADMIN" and bool(user.get("isTeamMember", False))
+    if not norm_room:
+        if not is_team:
+            raise HTTPException(status_code=403, detail="Movbee internal team privileges required")
+    elif not is_team:
+        room_doc = await RoomRepository(mongo_db).get_by_code(norm_room)
+        if not room_doc:
+            raise HTTPException(status_code=404, detail="Room not found")
+        if not RoomRepository.is_creator(room_doc, user["mongoId"]):
+            raise HTTPException(
+                status_code=403,
+                detail="Only the room creator or Movbee internal team can view room permission history.",
+            )
+    events = await PermissionAuditRepository(mongo_db).list_recent(room_code=norm_room)
     return {"events": events}
+
+
+ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".webm", ".ogg", ".mov", ".m4v", ".mkv"}
+ALLOWED_VIDEO_CONTENT_TYPES = {
+    "video/mp4",
+    "video/webm",
+    "video/ogg",
+    "video/quicktime",
+    "video/x-matroska",
+    "application/octet-stream",
+}
+MAX_VIDEO_UPLOAD_BYTES = max(1024 * 1024, int(os.getenv("MAX_VIDEO_UPLOAD_BYTES", str(500 * 1024 * 1024))))
+
+
+def _validate_video_filename_and_extension(filename: Optional[str]) -> str:
+    clean = (filename or "").strip()
+    if not clean or "\x00" in clean or "/" in clean or "\\" in clean or ":" in clean or clean in {".", ".."}:
+        raise HTTPException(status_code=400, detail="Invalid video filename.")
+    ext = os.path.splitext(clean)[1].lower()
+    if ext not in ALLOWED_VIDEO_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported video file extension. Allowed formats: mp4, webm, ogg, mov, m4v, mkv.",
+        )
+    return clean
+
+
+def _safe_resolve_upload_path(local_path: Optional[str]) -> str:
+    clean = (local_path or "").strip()
+    if not clean or "\x00" in clean or os.path.isabs(clean) or ":" in clean:
+        raise HTTPException(status_code=400, detail="Invalid video file path.")
+    upload_root = os.path.realpath(UPLOAD_DIR)
+    candidate = os.path.realpath(os.path.join(upload_root, clean))
+    try:
+        in_root = os.path.commonpath([upload_root, candidate]) == upload_root
+    except ValueError:
+        in_root = False
+    if not in_root or candidate == upload_root:
+        raise HTTPException(status_code=403, detail="Access to requested file path is forbidden.")
+    return candidate
 
 
 # Video Management
@@ -1703,152 +2201,275 @@ async def upload_video(
     description: Optional[str] = Form(None),
     user: dict = Depends(require_admin),
 ):
-    original_filename = file.filename
-    file_extension = os.path.splitext(original_filename)[1]
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB video database is unavailable")
+
+    original_filename = os.path.basename((file.filename or "").strip())
+    _validate_video_filename_and_extension(original_filename)
+    file_extension = os.path.splitext(original_filename)[1].lower()
     unique_filename = f"{uuid.uuid4()}{file_extension}"
-    
-    file_path = os.path.join(UPLOAD_DIR, unique_filename)
-    
-    content = await file.read()
-    with open(file_path, "wb") as f:
-        f.write(content)
-        
-    checksum = hashlib.sha256(content).hexdigest()
-    
-    with db_session() as db:
-        new_video = models.Video(
+    file_path = _safe_resolve_upload_path(unique_filename)
+
+    raw_ct = (file.content_type or "video/mp4").split(";")[0].strip().lower()
+    safe_content_type = raw_ct if raw_ct in ALLOWED_VIDEO_CONTENT_TYPES else "video/mp4"
+
+    hasher = hashlib.sha256()
+    total_written = 0
+    checked_magic = False
+    try:
+        with open(file_path, "wb") as f:
+            while True:
+                chunk = await file.read(65536)
+                if not chunk:
+                    break
+                if not checked_magic:
+                    checked_magic = True
+                    if has_disallowed_non_video_signature(chunk[:1024]):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="File content does not match a supported video format.",
+                        )
+                total_written += len(chunk)
+                if total_written > MAX_VIDEO_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="Uploaded file exceeds the maximum allowed size.")
+                hasher.update(chunk)
+                await asyncio.to_thread(f.write, chunk)
+
+        checksum = hasher.hexdigest()
+        video_repo = VideoRepository(mongo_db)
+        vdoc = await video_repo.create_video(
             title=title,
             description=description,
             source="upload",
             local_path=unique_filename,
-            file_size=len(content),
+            file_size=total_written,
             duration=180.0,
             checksum=checksum,
-            content_type=file.content_type or "video/mp4"
+            content_type=safe_content_type,
+            owner_user_id=user["mongoId"],
+            visibility="private",
+            media_category="video",
         )
-        db.add(new_video)
-        db.flush()
-        
         base_url = str(request.base_url).rstrip("/")
-        new_video.download_url = f"{base_url}/api/videos/{new_video.id}/stream"
-        db.commit()
-        
-        serialized = serialize_video(new_video)
-        
-    return serialized
+        download_url = f"{base_url}/api/videos/{vdoc['_id']}/stream"
+        updated_doc = await video_repo.update_download_url(vdoc["_id"], download_url)
+        return VideoRepository.serialize_video(updated_doc or vdoc)
+    except HTTPException:
+        try:
+            if os.path.exists(file_path):
+                os.remove(file_path)
+        except Exception:
+            pass
+        raise
+    except Exception:
+        try:
+            if os.path.exists(file_path):
+                os.remove(file_path)
+        except Exception:
+            pass
+        raise
+
 
 @app.post("/api/videos/local-metadata")
 async def create_local_video_metadata(req: LocalVideoMetadataRequest, user: dict = Depends(require_admin)):
-    with db_session() as db:
-        new_video = models.Video(
-            title=req.title,
-            description=f"Local video file (Resolution: {req.resolution})",
-            source="local",
-            local_path=req.fileName,
-            file_size=req.size,
-            duration=req.duration,
-            checksum=req.checksum,
-            content_type="video/mp4",
-            resolution=req.resolution
-        )
-        db.add(new_video)
-        db.flush()
-        
-        new_video.download_url = None
-        db.commit()
-        
-        serialized = serialize_video(new_video)
-        
-    return serialized
+    safe_file_name = _validate_video_filename_and_extension(req.fileName)
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB video database is unavailable")
+
+    vdoc = await VideoRepository(mongo_db).create_video(
+        title=req.title,
+        description=f"Local video file (Resolution: {req.resolution})",
+        source="local",
+        local_path=safe_file_name,
+        file_size=req.size,
+        duration=req.duration,
+        checksum=req.checksum,
+        content_type="video/mp4",
+        resolution=req.resolution,
+        download_url=None,
+        owner_user_id=user["mongoId"],
+        visibility="private",
+        media_category="video",
+    )
+    return VideoRepository.serialize_video(vdoc)
+
 
 @app.get("/api/videos")
-async def get_videos(search: Optional[str] = Query(None)):
-    with db_session() as db:
-        query = db.query(models.Video)
-        if search:
-            query = query.filter(models.Video.title.ilike(f"%{search}%"))
-        video_list = query.all()
-        return [serialize_video(v) for v in video_list]
+async def get_videos(
+    search: Optional[str] = Query(None),
+    includeUnsupported: bool = Query(False),
+    user: dict = Depends(get_current_user),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB video database is unavailable")
+    accessible_rooms = await _get_accessible_room_codes_for_user(mongo_db, user)
+    docs = await VideoRepository(mongo_db).list_videos(
+        search=search,
+        owner_user_id=user["mongoId"],
+        accessible_room_codes=accessible_rooms,
+        include_unsupported=bool(includeUnsupported and user.get("isTeamMember")),
+    )
+    return [VideoRepository.serialize_video(v) for v in docs]
+
 
 @app.get("/api/videos/{video_id}")
-async def get_video(video_id: int):
-    with db_session() as db:
-        video = db.query(models.Video).filter_by(id=video_id).first()
-        if not video:
-            raise HTTPException(status_code=404, detail="Video not found")
-        return serialize_video(video)
+async def get_video(video_id: str, user: dict = Depends(get_current_user)):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB video database is unavailable")
+    vdoc = await VideoRepository(mongo_db).get_by_id_or_legacy(video_id)
+    if not vdoc:
+        raise HTTPException(status_code=404, detail="Video not found")
+    accessible_rooms = await _get_accessible_room_codes_for_user(mongo_db, user)
+    if not VideoRepository.can_user_access_video(
+        vdoc,
+        user_id=user["mongoId"],
+        accessible_room_codes=accessible_rooms,
+    ):
+        raise HTTPException(status_code=403, detail="You do not have permission to access this video.")
+    if not is_playable_video_doc(vdoc):
+        raise HTTPException(
+            status_code=415,
+            detail="This file is not a supported video format for room playback.",
+        )
+    accessible_rooms = await _get_accessible_room_codes_for_user(mongo_db, user)
+    if not VideoRepository.can_user_access_video(
+        vdoc,
+        user_id=user["mongoId"],
+        accessible_room_codes=accessible_rooms,
+    ):
+        raise HTTPException(status_code=403, detail="You do not have permission to access this video.")
+    return VideoRepository.serialize_video(vdoc)
+
 
 @app.delete("/api/videos/{video_id}")
-async def delete_video(video_id: int, user: dict = Depends(require_admin)):
-    with db_session() as db:
-        video = db.query(models.Video).filter_by(id=video_id).first()
-        if not video:
-            raise HTTPException(status_code=404, detail="Video not found")
-        
-        if video.local_path:
-            file_path = os.path.join(UPLOAD_DIR, video.local_path)
+async def delete_video(video_id: str, user: dict = Depends(require_admin)):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB video database is unavailable")
+    repo = VideoRepository(mongo_db)
+    existing = await repo.get_by_id_or_legacy(video_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Video not found")
+    owner_id = str(existing.get("ownerUserId") or "")
+    if owner_id and owner_id != user["mongoId"] and not bool(user.get("isTeamMember", False)):
+        raise HTTPException(status_code=403, detail="Only the owner or Movbee team can delete this video.")
+    vdoc = await repo.delete_video(video_id)
+    if not vdoc:
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    local_path = vdoc.get("localPath")
+    if local_path:
+        try:
+            file_path = _safe_resolve_upload_path(local_path)
             if os.path.exists(file_path):
-                try:
-                    os.remove(file_path)
-                except Exception:
-                    pass
-                    
-        db.delete(video)
+                os.remove(file_path)
+        except Exception:
+            pass
     return "Video deleted successfully"
 
+
 @app.get("/api/videos/{video_id}/stream")
-async def stream_video(video_id: int, request: Request, user: dict = Depends(get_current_user)):
-    with db_session() as db:
-        video = db.query(models.Video).filter_by(id=video_id).first()
-        if not video:
-            raise HTTPException(status_code=404, detail="Video not found")
-            
-        source = video.source
-        drive_file_id = video.drive_file_id
-        local_path = video.local_path
-        content_type = video.content_type
-        
+async def stream_video(video_id: str, request: Request, user: dict = Depends(get_current_user)):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB video database is unavailable")
+    vdoc = await VideoRepository(mongo_db).get_by_id_or_legacy(video_id)
+    if not vdoc:
+        raise HTTPException(status_code=404, detail="Video not found")
+    accessible_rooms = await _get_accessible_room_codes_for_user(mongo_db, user)
+    if not VideoRepository.can_user_access_video(
+        vdoc,
+        user_id=user["mongoId"],
+        accessible_room_codes=accessible_rooms,
+    ):
+        raise HTTPException(status_code=403, detail="You do not have permission to access this video.")
+    source = vdoc.get("source")
+    drive_file_id = vdoc.get("driveFileId")
+    local_path = vdoc.get("localPath")
+    content_type = vdoc.get("contentType")
+
     if source == "drive":
+        if not is_playable_video_doc(vdoc):
+            raise HTTPException(status_code=415, detail="This file is not a supported video format for room playback.")
         return await stream_drive_video(drive_file_id, request, user=user)
-        
-    file_path = os.path.join(UPLOAD_DIR, local_path)
-    if not os.path.exists(file_path):
+
+    if not local_path:
         raise HTTPException(status_code=404, detail="Video file not found")
-        
+    file_path = _safe_resolve_upload_path(local_path)
+    if not is_playable_video_doc(vdoc):
+        raise HTTPException(status_code=415, detail="This file is not a supported video format for room playback.")
+    if not os.path.isfile(file_path):
+        raise HTTPException(status_code=404, detail="Video file not found")
+
+    raw_ct = (content_type or "video/mp4").split(";")[0].strip().lower()
+    safe_ct = raw_ct if raw_ct in ALLOWED_VIDEO_CONTENT_TYPES else "video/mp4"
     range_header = request.headers.get("range")
     file_size = os.path.getsize(file_path)
-    start, end = 0, file_size - 1
-    
-    if range_header:
-        range_value = range_header.strip().split("=")[-1]
-        parts = range_value.split("-")
-        if parts[0]:
-            start = int(parts[0])
-        if len(parts) > 1 and parts[1]:
-            end = int(parts[1])
-            
-    chunk_size = min(1024 * 1024, end - start + 1)
-    end = start + chunk_size - 1
-    
-    headers = {
-        "Content-Range": f"bytes {start}-{end}/{file_size}",
-        "Accept-Ranges": "bytes",
-        "Content-Length": str(chunk_size),
-        "Content-Type": content_type,
-    }
-    
+
+    if not range_header:
+        def full_file_iterator():
+            with open(file_path, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    yield chunk
+
+        return StreamingResponse(
+            full_file_iterator(),
+            status_code=200,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(file_size),
+                "Content-Type": safe_ct,
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    try:
+        parsed_range = parse_and_validate_http_range(range_header, file_size)
+        if parsed_range is None or file_size <= 0:
+            raise DriveValidationError("Empty or invalid Range.")
+        start, end = parsed_range
+    except (DriveValidationError, ValueError):
+        return JSONResponse(
+            status_code=416,
+            content={"message": "Requested byte range not satisfiable."},
+            headers={
+                "Content-Range": f"bytes */{file_size}",
+                "Accept-Ranges": "bytes",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    chunk_size = end - start + 1
+
     def file_iterator():
         with open(file_path, "rb") as f:
             f.seek(start)
-            bytes_to_read = chunk_size
-            while bytes_to_read > 0:
-                chunk = f.read(min(8192, bytes_to_read))
+            remaining = chunk_size
+            while remaining > 0:
+                chunk = f.read(min(65536, remaining))
                 if not chunk:
                     break
                 yield chunk
-                bytes_to_read -= len(chunk)
-                
-    return StreamingResponse(file_iterator(), status_code=206, headers=headers)
+                remaining -= len(chunk)
+
+    return StreamingResponse(
+        file_iterator(),
+        status_code=206,
+        headers={
+            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(chunk_size),
+            "Content-Type": safe_ct,
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 # Room Management (MongoDB Stage 3B.1)
 async def generate_room_code_async(room_repo: RoomRepository) -> str:
@@ -1869,12 +2490,22 @@ async def create_room(req: RoomRequest, user: dict = Depends(get_current_user)):
     room_repo = RoomRepository(mongo_db)
     membership_repo = RoomMembershipRepository(mongo_db)
 
-    has_password = req.password is not None and req.password != ""
-    password_hash = hash_password(req.password) if has_password else None
+    # Every room is protected. When the caller does not provide a password,
+    # generate one from the unique room code so it cannot collide with another
+    # room's generated password. The plaintext is returned only in this create
+    # response so the creator can share it with invitees.
+    requested_password = (req.password or "").strip()
+    has_password = True
 
     room_doc = None
     for _ in range(5):
         code = await generate_room_code_async(room_repo)
+        room_password = requested_password or f"Movbee-{code}-{secrets.token_urlsafe(4)}"
+        try:
+            _validate_password_byte_limit(room_password, field_label="Room password")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        password_hash = await hash_password_async(room_password)
         try:
             room_doc = await room_repo.create_room(
                 code=code,
@@ -1915,12 +2546,14 @@ async def create_room(req: RoomRequest, user: dict = Depends(get_current_user)):
             detail="Failed to initialize creator membership for room",
         ) from exc
 
-    return await serialize_room_async(
+    serialized = await serialize_room_async(
         room_doc,
         mongo_db,
         viewer_username=user["username"],
         viewer_user_id=user["mongoId"],
     )
+    serialized["generatedPassword"] = room_password
+    return serialized
 
 
 @app.get("/api/rooms")
@@ -1930,12 +2563,56 @@ async def get_all_rooms(user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
 
     room_docs = await RoomRepository(mongo_db).list_rooms(active_only=False)
-    return [await serialize_room_async(doc, mongo_db) for doc in room_docs]
+    if not room_docs:
+        return []
+
+    video_ids = [doc["currentVideoId"] for doc in room_docs if doc.get("currentVideoId") is not None]
+    legacy_video_ids = [
+        int(doc["currentVideoLegacyId"])
+        for doc in room_docs
+        if doc.get("currentVideoId") is None and doc.get("currentVideoLegacyId") is not None
+    ]
+    creator_ids = [doc["creatorId"] for doc in room_docs if doc.get("creatorId") is not None]
+
+    video_repo = VideoRepository(mongo_db)
+    videos_by_id: dict[ObjectId, dict] = {}
+    if video_ids:
+        for vdoc in await video_repo.list_by_ids(video_ids):
+            if vdoc.get("_id") is not None:
+                videos_by_id[vdoc["_id"]] = vdoc
+
+    videos_by_legacy_id: dict[int, dict] = {}
+    if legacy_video_ids:
+        for vdoc in await video_repo.list_by_legacy_ids(legacy_video_ids):
+            if vdoc.get("legacyId") is not None:
+                videos_by_legacy_id[int(vdoc["legacyId"])] = vdoc
+
+    creators_by_id = await UserRepository(mongo_db).get_by_ids(creator_ids) if creator_ids else {}
+
+    serialized: list[dict] = []
+    for doc in room_docs:
+        vid_doc = None
+        if doc.get("currentVideoId") is not None:
+            vid_doc = videos_by_id.get(doc["currentVideoId"])
+        elif doc.get("currentVideoLegacyId") is not None:
+            vid_doc = videos_by_legacy_id.get(int(doc["currentVideoLegacyId"]))
+
+        c_doc = creators_by_id.get(str(doc.get("creatorId"))) if doc.get("creatorId") is not None else None
+        serialized.append(
+            await serialize_room_async(
+                doc,
+                mongo_db,
+                preloaded_video=vid_doc,
+                preloaded_creator=c_doc,
+            )
+        )
+    return serialized
 
 
 @app.post("/api/rooms/join/{code}")
 async def join_room(
     code: str,
+    request: Request,
     req: Optional[JoinRoomRequest] = Body(default=None),
     user: dict = Depends(get_current_user),
 ):
@@ -1952,6 +2629,8 @@ async def join_room(
     if not bool(room_doc.get("active", True)):
         raise HTTPException(status_code=410, detail="Room session has ended")
 
+    client_ip = _extract_client_ip(request)
+    join_rate_key = f"{client_ip}:{user['username']}:{room_doc['code']}"
     if bool(room_doc.get("isPasswordProtected", False)):
         # Only the authenticated MongoDB room creator (by creatorId ObjectId) may bypass the room password.
         is_creator = RoomRepository.is_creator(room_doc, user["mongoId"])
@@ -1966,7 +2645,18 @@ async def join_room(
                         "requiresPassword": True,
                     },
                 )
-            if not verify_password(supplied_password, room_doc.get("passwordHash") or ""):
+            retry_after = _room_join_rate_limiter.check(join_rate_key)
+            if retry_after > 0:
+                return JSONResponse(
+                    status_code=429,
+                    headers={"Retry-After": str(retry_after)},
+                    content={
+                        "message": "Too many incorrect room password attempts. Please wait and try again.",
+                        "detail": "Too many incorrect room password attempts. Please wait and try again.",
+                    },
+                )
+            if not await verify_password_async(supplied_password, room_doc.get("passwordHash") or ""):
+                _room_join_rate_limiter.record_failure(join_rate_key)
                 return JSONResponse(
                     status_code=403,
                     content={
@@ -1975,6 +2665,7 @@ async def join_room(
                         "requiresPassword": True,
                     },
                 )
+            _room_join_rate_limiter.reset(join_rate_key)
 
     await membership_repo.upsert_membership(
         room_id=room_doc["_id"],
@@ -2034,6 +2725,11 @@ async def _build_room_member_roster(room_doc: dict, mongo_db) -> list[dict]:
     membership_docs = await RoomMembershipRepository(mongo_db).list_by_room_code(room_code, active_only=True)
     user_repo = UserRepository(mongo_db)
 
+    usernames_to_fetch = [m.get("username") for m in membership_docs if m.get("username")]
+    if creator_username:
+        usernames_to_fetch.append(creator_username)
+    users_by_name = await user_repo.get_by_usernames(usernames_to_fetch)
+
     seen: set[str] = set()
     roster: list[dict] = []
 
@@ -2042,7 +2738,7 @@ async def _build_room_member_roster(room_doc: dict, mongo_db) -> list[dict]:
         if not uname or uname in seen:
             continue
         seen.add(uname)
-        udoc = await user_repo.get_by_username(uname)
+        udoc = users_by_name.get(uname)
         acc_role = (udoc.get("role") if udoc else None) or "ROLE_VIEWER"
         is_owner = RoomRepository.is_creator(room_doc, mdoc.get("userId")) or uname == creator_username
         level = "OWNER" if is_owner else ((mdoc.get("permissionLevel") or PERMISSION_STANDARD).upper())
@@ -2094,7 +2790,7 @@ async def _build_room_member_roster(room_doc: dict, mongo_db) -> list[dict]:
         )
 
     if creator_username and creator_username not in seen:
-        c_doc = await user_repo.get_by_username(creator_username)
+        c_doc = users_by_name.get(creator_username)
         acc_role = (c_doc.get("role") if c_doc else None) or "ROLE_ADMIN"
         is_online = creator_username in online_members
         full_name = (c_doc.get("fullName") or c_doc.get("displayName")) if c_doc else None
@@ -2226,6 +2922,127 @@ async def _broadcast_room_state(
     return snapshot
 
 
+async def _pause_room_playback_on_controller_disconnect(
+    room_code: str,
+    controller_username: str,
+    mongo_db,
+) -> None:
+    """Pause active room playback cleanly if the sole active controller disconnects or leaves."""
+    if not room_code or not controller_username or mongo_db is None:
+        return
+    try:
+        room_doc = await RoomRepository(mongo_db).get_by_code(room_code)
+    except Exception:
+        return
+    if not room_doc or not bool(room_doc.get("active", True)):
+        return
+
+    runtime = room_playback_runtime.get(room_code, {})
+    creator_username = (room_doc.get("creator") or {}).get("username") or ""
+    active_controller = runtime.get("controllerUsername") or creator_username
+    if controller_username != active_controller:
+        return
+
+    playback = room_doc.get("playbackState") or {}
+    is_playing = bool(runtime.get("playing", playback.get("playing", False)))
+    if not is_playing:
+        return
+
+    now_ms = int(time.time() * 1000)
+    live = _compute_live_playback_snapshot(room_doc, now_ms=now_ms)
+    paused_time = live["currentTime"]
+    pb_rate = live["playbackRate"]
+    seq = _next_sync_seq(room_code)
+
+    try:
+        await RoomRepository(mongo_db).update_playback_state(
+            room_code,
+            action_type="PAUSE",
+            current_time=paused_time,
+            updated_by_id=playback.get("lastUpdatedById") or room_doc.get("creatorId"),
+        )
+    except Exception:
+        pass
+
+    room_playback_runtime[room_code] = {
+        "currentTime": paused_time,
+        "playing": False,
+        "playbackRate": pb_rate,
+        "provider": runtime.get("provider"),
+        "fileId": runtime.get("fileId"),
+        "updatedAtMs": now_ms,
+        "syncSeq": seq,
+        "controllerUsername": active_controller,
+    }
+    pause_payload = {
+        "action": "PAUSE",
+        "sender": controller_username,
+        "controllerUsername": active_controller,
+        "isController": True,
+        "playing": False,
+        "status": "paused",
+        "currentTime": paused_time,
+        "current_time": paused_time,
+        "playbackRate": pb_rate,
+        "serverTimestamp": now_ms,
+        "updated_at": now_ms,
+        "syncSeq": seq,
+        "autoPaused": True,
+        "reason": "CONTROLLER_DISCONNECTED",
+    }
+    await room_manager.broadcast(f"/topic/room/{room_code}/sync", json.dumps(pause_payload))
+
+
+async def _revoke_user_room_runtime(room_code: str, username: str) -> None:
+    """Revoke all ephemeral state, STOMP room subs, and browser/video/audio WS sockets for a user in a room."""
+    _clear_user_room_location(room_code, username)
+    ready_bucket = viewer_ready_db.get(room_code)
+    if ready_bucket is not None:
+        ready_bucket.pop(username, None)
+        if not ready_bucket:
+            viewer_ready_db.pop(room_code, None)
+
+    room_manager.remove_member(room_code, username)
+    await browser_control_plane.handle_user_kicked(room_code, username)
+
+    for active_conn in list(room_manager.connections.values()):
+        if active_conn.username == username:
+            for sid in [
+                k for k, v in active_conn.subscriptions.items()
+                if v.startswith(f"/topic/room/{room_code}/")
+            ]:
+                del active_conn.subscriptions[sid]
+            active_conn.room_codes.discard(room_code)
+            if active_conn.room_code == room_code:
+                active_conn.room_code = next(iter(active_conn.room_codes), None)
+
+
+async def _close_room_runtime(room_code: str, actor_username: str, mongo_db) -> None:
+    """Teardown all runtime state, STOMP sockets, metrics dicts, and browser sessions for an ended room."""
+    _clear_all_room_locations(room_code)
+    room_playback_runtime.pop(room_code, None)
+    _sync_seq_counters.pop(room_code, None)
+    viewer_ready_db.pop(room_code, None)
+    if mongo_db is not None:
+        await RoomMembershipRepository(mongo_db).clear_room_ephemeral_state(room_code)
+        await PlaybackSessionRepository(mongo_db).release_room_sessions(room_code)
+
+    await room_manager.broadcast(
+        f"/topic/room/{room_code}/events",
+        json.dumps(
+            {
+                "type": "ROOM_ENDED",
+                "roomCode": room_code,
+                "actorUsername": actor_username,
+                "message": "Room session ended by the host.",
+                "timestamp": format_iso_utc(utc_now()),
+            }
+        ),
+    )
+    await room_manager.close_room_connections(room_code)
+    await browser_control_plane.close_room(room_code)
+
+
 async def _execute_remove_room_member(
     room_doc: dict,
     mongo_db,
@@ -2265,20 +3082,9 @@ async def _execute_remove_room_member(
         summary=f"{clean_target} was removed from room {room_code} by {actor_username}.",
     )
 
-    room_manager.remove_member(room_code, clean_target)
-    await browser_control_plane.handle_user_kicked(room_code, clean_target)
     await room_manager.broadcast(f"/topic/room/{room_code}/kick/{clean_target}", "kicked")
-
-    # Revoke active room topic subscriptions so removed user stops receiving room events immediately
-    for other_conn in list(room_manager.connections.values()):
-        if other_conn.username == clean_target:
-            for sid in [
-                k for k, v in other_conn.subscriptions.items()
-                if v.startswith(f"/topic/room/{room_code}/")
-            ]:
-                del other_conn.subscriptions[sid]
-            if other_conn.room_code == room_code:
-                other_conn.room_code = None
+    await _pause_room_playback_on_controller_disconnect(room_code, clean_target, mongo_db)
+    await _revoke_user_room_runtime(room_code, clean_target)
 
     leave_msg = {
         "sender": "System",
@@ -2311,25 +3117,20 @@ async def _execute_remove_room_member(
 
 @app.get("/api/rooms/{code}/members")
 async def get_room_members(code: str, user: dict = Depends(get_current_user)):
+    room_doc = await ensure_room_membership_async(
+        code, user["username"], verified_user_id=user["mongoId"]
+    )
     mongo_db = get_mongo_database()
     if mongo_db is None:
         raise HTTPException(status_code=503, detail="Database is unavailable")
-    room_doc = await RoomRepository(mongo_db).get_by_code(code)
-    if not room_doc:
-        raise HTTPException(status_code=404, detail="Room not found")
-    if not bool(room_doc.get("active", True)):
-        raise HTTPException(status_code=410, detail="Room session has ended")
-
-    is_admin_user = user.get("role") == "ROLE_ADMIN"
-    if not is_admin_user:
-        await ensure_room_membership_async(code, user["username"])
-
     return await _build_room_snapshot(room_doc, mongo_db)
 
 
 @app.get("/api/rooms/{code}/map")
 async def get_room_map(code: str, user: dict = Depends(get_current_user)):
-    room_doc = await ensure_room_membership_async(code, user["username"])
+    room_doc = await ensure_room_membership_async(
+        code, user["username"], verified_user_id=user["mongoId"]
+    )
     mongo_db = get_mongo_database()
     if mongo_db is None:
         raise HTTPException(status_code=503, detail="Database is unavailable")
@@ -2498,17 +3299,8 @@ async def leave_room(code: str, user: dict = Depends(get_current_user)):
             room_code=room_code, username=user["username"]
         )
 
-    room_manager.remove_member(room_code, user["username"])
-    await browser_control_plane.handle_user_disconnected(room_code, user["username"])
-    for active_conn in list(room_manager.connections.values()):
-        if active_conn.username == user["username"]:
-            for sid in [
-                k for k, v in active_conn.subscriptions.items()
-                if v.startswith(f"/topic/room/{room_code}/")
-            ]:
-                del active_conn.subscriptions[sid]
-            if active_conn.room_code == room_code:
-                active_conn.room_code = None
+    await _pause_room_playback_on_controller_disconnect(room_code, user["username"], mongo_db)
+    await _revoke_user_room_runtime(room_code, user["username"])
 
     await room_manager.broadcast(
         f"/topic/room/{room_code}/location",
@@ -2543,7 +3335,7 @@ async def remove_room_member(
     target_username: str,
     user: dict = Depends(get_current_user),
 ):
-    room_doc = await require_room_permission_manager_async(code, user)
+    room_doc, _ = await require_room_participant_remover_async(code, user)
     mongo_db = get_mongo_database()
     if mongo_db is None:
         raise HTTPException(status_code=503, detail="Database is unavailable")
@@ -2664,7 +3456,9 @@ async def update_room_member_permissions(
 @app.get("/api/rooms/{code}/analytics")
 async def get_analytics(code: str, user: dict = Depends(get_current_user)):
     mongo_db = get_mongo_database()
-    room_doc = await ensure_room_membership_async(code, user["username"])
+    room_doc = await ensure_room_membership_async(
+        code, user["username"], verified_user_id=user["mongoId"]
+    )
 
     playback = room_doc.get("playbackState") or {}
     playing = bool(playback.get("playing", False))
@@ -2676,12 +3470,11 @@ async def get_analytics(code: str, user: dict = Depends(get_current_user)):
         if vdoc:
             video_title = vdoc.get("title") or video_title
             current_video_ref = str(vdoc["_id"])
-    elif room_doc.get("currentVideoLegacyId") is not None:
-        with db_session() as db:
-            legacy_vid = db.query(models.Video).filter_by(id=int(room_doc["currentVideoLegacyId"])).first()
-            if legacy_vid:
-                video_title = legacy_vid.title or video_title
-                current_video_ref = legacy_vid.id
+    elif room_doc.get("currentVideoLegacyId") is not None and mongo_db is not None:
+        vdoc = await VideoRepository(mongo_db).get_by_legacy_id(int(room_doc["currentVideoLegacyId"]))
+        if vdoc:
+            video_title = vdoc.get("title") or video_title
+            current_video_ref = str(vdoc["_id"])
 
     active_viewers = len(room_manager.get_members(code))
     peak_users = room_manager.peak_users.get(code, 0)
@@ -2709,39 +3502,37 @@ async def change_room_video(code: str, video_id: str, user: dict = Depends(get_c
     await require_room_controller_async(code, user)
     room_repo = RoomRepository(mongo_db)
 
-    source = None
-    drive_file_id = None
-    content_type = None
+    vdoc = await VideoRepository(mongo_db).get_by_id_or_legacy(video_id)
+    if not vdoc:
+        raise HTTPException(status_code=404, detail="Video not found")
+    accessible_rooms = await _get_accessible_room_codes_for_user(mongo_db, user)
+    if not VideoRepository.can_user_access_video(
+        vdoc,
+        user_id=user["mongoId"],
+        accessible_room_codes=accessible_rooms,
+    ):
+        raise HTTPException(status_code=403, detail="You do not have permission to access this video.")
+    if not is_playable_video_doc(vdoc):
+        raise HTTPException(
+            status_code=415,
+            detail="This file is not a supported video format for room playback.",
+        )
 
-    if ObjectId.is_valid(video_id):
-        vdoc = await VideoRepository(mongo_db).get_by_id(video_id)
-        if not vdoc:
-            raise HTTPException(status_code=404, detail="Video not found")
+    if (not ObjectId.is_valid(video_id)) and vdoc.get("legacyId") is not None:
         updated_room = await room_repo.set_current_video_and_reset_playback(
             code,
-            video_id=video_id,
+            legacy_video_id=int(vdoc["legacyId"]),
             updated_by_id=user["mongoId"],
         )
-        source = vdoc.get("source")
-        drive_file_id = vdoc.get("driveFileId")
-        content_type = vdoc.get("contentType")
     else:
-        if not video_id.lstrip("-").isdigit():
-            raise HTTPException(status_code=404, detail="Video not found")
-        legacy_vid_id = int(video_id)
-        with db_session() as db:
-            video = db.query(models.Video).filter_by(id=legacy_vid_id).first()
-            if not video:
-                raise HTTPException(status_code=404, detail="Video not found")
-            source = video.source
-            drive_file_id = video.drive_file_id
-            content_type = video.content_type
-
         updated_room = await room_repo.set_current_video_and_reset_playback(
             code,
-            legacy_video_id=legacy_vid_id,
+            video_id=vdoc["_id"],
             updated_by_id=user["mongoId"],
         )
+    source = vdoc.get("source")
+    drive_file_id = vdoc.get("driveFileId")
+    content_type = vdoc.get("contentType")
 
     serialized_room = await serialize_room_async(
         updated_room,
@@ -2752,6 +3543,7 @@ async def change_room_video(code: str, video_id: str, user: dict = Depends(get_c
 
     # Reset viewer pre-buffer gate for this room and update runtime playback metadata
     viewer_ready_db[code] = {}
+    vid_change_seq = _next_sync_seq(code)
     room_playback_runtime[code] = {
         "currentTime": 0.0,
         "playing": False,
@@ -2759,6 +3551,7 @@ async def change_room_video(code: str, video_id: str, user: dict = Depends(get_c
         "provider": "google_drive" if source == "drive" else source,
         "fileId": drive_file_id,
         "updatedAtMs": int(time.time() * 1000),
+        "syncSeq": vid_change_seq,
         "controllerUsername": user["username"],
     }
 
@@ -2775,6 +3568,7 @@ async def change_room_video(code: str, video_id: str, user: dict = Depends(get_c
                 "currentTime": 0.0,
                 "playing": False,
                 "playbackRate": 1.0,
+                "syncSeq": vid_change_seq,
                 "controllerUsername": user["username"],
                 "serverTimestamp": int(time.time() * 1000),
             }
@@ -2788,25 +3582,8 @@ async def change_room_video(code: str, video_id: str, user: dict = Depends(get_c
 async def end_room_session(code: str, user: dict = Depends(get_current_user)):
     await require_room_creator_async(code, user)
     await _get_room_repo().set_active(code, False)
-    _clear_all_room_locations(code)
-    room_playback_runtime.pop(code, None)
     mongo_db = get_mongo_database()
-    if mongo_db is not None:
-        await RoomMembershipRepository(mongo_db).clear_room_ephemeral_state(code)
-        await PlaybackSessionRepository(mongo_db).release_room_sessions(code)
-    await room_manager.broadcast(
-        f"/topic/room/{code}/events",
-        json.dumps(
-            {
-                "type": "ROOM_ENDED",
-                "roomCode": code,
-                "actorUsername": user["username"],
-                "message": "Room session ended by the host.",
-                "timestamp": format_iso_utc(utc_now()),
-            }
-        ),
-    )
-    await browser_control_plane.close_room(code)
+    await _close_room_runtime(code, user["username"], mongo_db)
     return "Session ended successfully"
 
 
@@ -2823,7 +3600,12 @@ async def update_room_password(
 
     raw_password = req.password if req is not None else None
     has_password = raw_password is not None and raw_password != ""
-    password_hash = hash_password(raw_password) if has_password else None
+    if has_password:
+        try:
+            _validate_password_byte_limit(raw_password, field_label="Room password")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    password_hash = await hash_password_async(raw_password) if has_password else None
 
     updated_room = await RoomRepository(mongo_db).update_password(
         code,
@@ -2853,20 +3635,19 @@ async def remove_room_password(code: str, user: dict = Depends(get_current_user)
 
 
 @app.get("/api/rooms/{code}/chat-history")
-async def get_chat_history(code: str, user: dict = Depends(get_current_user)):
-    await ensure_room_membership_async(code, user["username"])
-    with db_session() as db:
-        history = db.query(models.ChatMessage).filter_by(room_code=code).order_by(models.ChatMessage.id.asc()).all()
-        return [
-            {
-                "id": msg.id,
-                "sender": msg.sender,
-                "content": msg.content,
-                "type": msg.type,
-                "timestamp": msg.timestamp
-            }
-            for msg in history
-        ]
+async def get_chat_history(
+    code: str,
+    limit: int = Query(default=200, ge=1, le=500),
+    user: dict = Depends(get_current_user),
+):
+    await ensure_room_membership_async(
+        code, user["username"], verified_user_id=user["mongoId"]
+    )
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB chat database is unavailable")
+    history_docs = await ChatMessageRepository(mongo_db).list_latest_by_room_code(code, limit=limit)
+    return [ChatMessageRepository.serialize_message(doc) for doc in history_docs]
 
 
 # ─────────────────────────────────────────────
@@ -2997,7 +3778,19 @@ async def connect_google_drive(
             redirect_path=safe_redirect,
             callback_url_fallback=fallback_cb,
         )
-        return oauth_payload
+        binding_cookie = sign_oauth_user_cookie(oauth_payload["state"], user["mongoId"])
+        resp = JSONResponse(content=oauth_payload)
+        is_https = _is_https_request(request)
+        resp.set_cookie(
+            key="movbee_gdrive_oauth_user",
+            value=binding_cookie,
+            max_age=600,
+            httponly=True,
+            samesite="none" if is_https else "lax",
+            secure=is_https,
+            path="/api/integrations/google-drive/callback",
+        )
+        return resp
     except Exception as exc:
         raise _translate_drive_exception(exc) from exc
 
@@ -3015,14 +3808,23 @@ async def google_drive_oauth_callback(
         safe_err = urllib.parse.quote(error.strip()[:64])
         if mode == "json":
             raise HTTPException(status_code=400, detail=f"Google Drive authorization failed ({error}).")
-        return RedirectResponse(url=f"{frontend_origin}/profile?drive=error&reason={safe_err}", status_code=302)
+        resp = RedirectResponse(url=f"{frontend_origin}/profile?drive=error&reason={safe_err}", status_code=302)
+        resp.delete_cookie("movbee_gdrive_oauth_user", path="/api/integrations/google-drive/callback")
+        return resp
 
     mongo_db = get_mongo_database()
     if mongo_db is None:
         raise HTTPException(status_code=503, detail="Database is unavailable")
 
     try:
-        state_record = consume_google_drive_oauth_state(state or "")
+        expected_user_id = verify_oauth_user_cookie(
+            request.cookies.get("movbee_gdrive_oauth_user"),
+            state or "",
+        )
+        state_record = consume_google_drive_oauth_state(
+            state or "",
+            expected_user_id=expected_user_id,
+        )
         exchanged = await exchange_drive_oauth_code(code=code or "", state_record=state_record)
         conn_repo = GoogleDriveConnectionRepository(mongo_db)
         existing = await conn_repo.get_by_user_id(exchanged["userId"])
@@ -3044,15 +3846,21 @@ async def google_drive_oauth_callback(
         )
         serialized = GoogleDriveConnectionRepository.serialize_connection(saved_doc)
         if mode == "json":
-            return {"connected": True, "connection": serialized}
+            resp: Response = JSONResponse(content={"connected": True, "connection": serialized})
+            resp.delete_cookie("movbee_gdrive_oauth_user", path="/api/integrations/google-drive/callback")
+            return resp
 
         safe_path = _safe_frontend_redirect_path(exchanged.get("redirectPath"), "/profile")
         sep = "&" if "?" in safe_path else "?"
-        return RedirectResponse(url=f"{frontend_origin}{safe_path}{sep}drive=connected", status_code=302)
+        resp = RedirectResponse(url=f"{frontend_origin}{safe_path}{sep}drive=connected", status_code=302)
+        resp.delete_cookie("movbee_gdrive_oauth_user", path="/api/integrations/google-drive/callback")
+        return resp
     except Exception as exc:
         if mode == "json":
             raise _translate_drive_exception(exc) from exc
-        return RedirectResponse(url=f"{frontend_origin}/profile?drive=error", status_code=302)
+        resp = RedirectResponse(url=f"{frontend_origin}/profile?drive=error", status_code=302)
+        resp.delete_cookie("movbee_gdrive_oauth_user", path="/api/integrations/google-drive/callback")
+        return resp
 
 
 class DriveGisTokenRequest(BaseModel):
@@ -3241,6 +4049,37 @@ async def get_google_drive_file_metadata(
             compatibility_note=probed.get("compatibilityNote"),
         )
         return probed
+    except Exception as exc:
+        raise _translate_drive_exception(exc) from exc
+
+
+@app.get("/api/google-drive/files/{file_id}/thumbnail")
+async def get_google_drive_file_thumbnail(
+    file_id: str,
+    preferPublic: bool = Query(default=False),
+    user: dict = Depends(get_current_user),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+    try:
+        clean_id = validate_drive_file_id(file_id)
+        access_token, api_key, _ = await _resolve_drive_credentials_for_user(
+            mongo_db, user["mongoId"], prefer_public=preferPublic
+        )
+        content_type, image_bytes = await fetch_drive_thumbnail(
+            file_id=clean_id,
+            access_token=access_token,
+            api_key=api_key,
+        )
+        return Response(
+            content=image_bytes,
+            media_type=content_type,
+            headers={
+                "Cache-Control": "private, max-age=3600",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
     except Exception as exc:
         raise _translate_drive_exception(exc) from exc
 
@@ -3660,8 +4499,12 @@ async def select_room_drive_video(
     )
 
     video_repo = VideoRepository(mongo_db)
-    existing_docs = await video_repo.list_by_source("drive")
-    vdoc = next((d for d in existing_docs if d.get("driveFileId") == clean_file_id), None)
+    vdoc = await video_repo.get_by_drive_file_id(clean_file_id)
+    classified_sel = classify_drive_video_metadata(
+        {"name": probed.get("fileName"), "mimeType": probed.get("mimeType")}
+    )
+    if not classified_sel.get("isSupportedVideo"):
+        raise HTTPException(status_code=400, detail="Unsupported non-video file cannot be selected in a room.")
     if vdoc is None:
         vdoc = await video_repo.create_video(
             title=probed["fileName"],
@@ -3672,7 +4515,22 @@ async def select_room_drive_video(
             duration=float(probed.get("durationSeconds") or 0.0),
             content_type=probed["mimeType"],
             resolution=probed.get("resolution"),
+            thumbnail_url=probed.get("thumbnail"),
+            owner_user_id=user["mongoId"],
+            visibility="room",
+            room_code=code,
+            media_category="video",
         )
+    else:
+        updated_v = await video_repo.promote_or_update_drive_metadata(
+            vdoc["_id"],
+            thumbnail_url=probed.get("thumbnail"),
+            duration=float(probed.get("durationSeconds") or 0.0),
+            resolution=probed.get("resolution"),
+            file_size=int(probed.get("fileSize") or 0),
+        )
+        if updated_v is not None:
+            vdoc = updated_v
 
     updated_room = await RoomRepository(mongo_db).set_current_video_and_reset_playback(
         code,
@@ -3687,6 +4545,7 @@ async def select_room_drive_video(
     )
 
     viewer_ready_db[code] = {}
+    drive_sel_seq = _next_sync_seq(code)
     room_playback_runtime[code] = {
         "currentTime": 0.0,
         "playing": False,
@@ -3694,6 +4553,7 @@ async def select_room_drive_video(
         "provider": "google_drive",
         "fileId": clean_file_id,
         "updatedAtMs": int(time.time() * 1000),
+        "syncSeq": drive_sel_seq,
         "controllerUsername": user["username"],
     }
 
@@ -3710,6 +4570,7 @@ async def select_room_drive_video(
                 "currentTime": 0.0,
                 "playing": False,
                 "playbackRate": 1.0,
+                "syncSeq": drive_sel_seq,
                 "isPublicAccess": probed["isPublicAccess"],
                 "controllerUsername": user["username"],
                 "serverTimestamp": int(time.time() * 1000),
@@ -3776,36 +4637,68 @@ async def load_drive_folder(req: DriveFolder, request: Request, user: dict = Dep
             "No supported video files found in this folder.",
         )
 
-    with db_session() as db:
-        existing_drive = db.query(models.Video).filter_by(source="drive").all()
-        existing_drive_ids = {v.drive_file_id for v in existing_drive if v.drive_file_id}
+    video_repo = VideoRepository(mongo_db)
+    all_drive_docs = await video_repo.list_by_source("drive")
+    by_drive_id = {d.get("driveFileId"): d for d in all_drive_docs if d.get("driveFileId")}
 
-        added = []
-        for df in drive_files:
-            fid = df["fileId"]
-            if fid not in existing_drive_ids:
-                new_video = models.Video(
-                    title=df["fileName"],
-                    description="Streamed from Google Drive",
-                    source="drive",
-                    local_path=None,
-                    file_size=int(df.get("fileSize") or 0),
-                    duration=float(df.get("durationSeconds") or 180.0),
-                    checksum=None,
-                    content_type=df.get("mimeType") or "video/mp4",
-                    download_url=None,
-                    drive_file_id=fid,
-                    resolution=df.get("resolution"),
-                )
-                db.add(new_video)
-                db.flush()
-                existing_drive_ids.add(fid)
-                added.append(serialize_video(new_video))
+    added = []
+    skipped_unsupported = 0
+    for df in drive_files:
+        fid = df["fileId"]
+        classified_df = classify_drive_video_metadata(
+            {"name": df.get("fileName"), "mimeType": df.get("mimeType")}
+        )
+        if not classified_df.get("isSupportedVideo"):
+            skipped_unsupported += 1
+            continue
+        existing_doc = by_drive_id.get(fid)
+        if existing_doc is None:
+            new_doc = await video_repo.create_video(
+                title=df["fileName"],
+                description="Streamed from Google Drive",
+                source="drive",
+                local_path=None,
+                file_size=int(df.get("fileSize") or 0),
+                duration=float(df.get("durationSeconds") or 0.0),
+                checksum=None,
+                content_type=df.get("mimeType") or "application/octet-stream",
+                download_url=None,
+                drive_file_id=fid,
+                resolution=df.get("resolution"),
+                thumbnail_url=df.get("thumbnail"),
+                owner_user_id=user["mongoId"],
+                visibility="private",
+                media_category="video",
+            )
+            by_drive_id[fid] = new_doc
+            all_drive_docs.append(new_doc)
+            added.append(VideoRepository.serialize_video(new_doc))
+        else:
+            refreshed = await video_repo.promote_or_update_drive_metadata(
+                existing_doc["_id"],
+                thumbnail_url=df.get("thumbnail"),
+                duration=float(df.get("durationSeconds") or 0.0),
+                resolution=df.get("resolution"),
+                file_size=int(df.get("fileSize") or 0),
+                visibility="private",
+            )
+            if refreshed is not None:
+                by_drive_id[fid] = refreshed
 
-        all_drive_vids = db.query(models.Video).filter_by(source="drive").all()
-        serialized_all_drive = [serialize_video(v) for v in all_drive_vids]
+    if not added and skipped_unsupported > 0 and len(drive_files) == skipped_unsupported:
+        raise HTTPException(
+            400,
+            "No supported video files found. Document or non-video files cannot be imported as videos.",
+        )
 
-    return {"added": len(added), "total": len(drive_files), "videos": serialized_all_drive}
+    valid_drive_docs = [d for d in by_drive_id.values() if is_playable_video_doc(d)]
+    serialized_all_drive = [VideoRepository.serialize_video(d) for d in valid_drive_docs]
+    return {
+        "added": len(added),
+        "total": len(drive_files) - skipped_unsupported,
+        "skippedUnsupported": skipped_unsupported,
+        "videos": serialized_all_drive,
+    }
 
 
 
@@ -3991,13 +4884,13 @@ def _start_background_download(file_id: str, content_type: str = "video/mp4") ->
                 drive_cache_db[file_id]["checksum"] = checksum
                 drive_cache_db[file_id]["completed_at"] = datetime.now().isoformat()
 
-            # Update database
-            with db_session() as db:
-                db_vids = db.query(models.Video).filter_by(source="drive", drive_file_id=file_id).all()
-                for v in db_vids:
-                    v.file_size = written
-                    v.checksum = checksum
-                db.commit()
+            # Update MongoDB video metadata for cached Drive asset
+            sync_db = _get_sync_mongo_db()
+            if sync_db is not None:
+                sync_db["videos"].update_many(
+                    {"source": "drive", "driveFileId": file_id},
+                    {"$set": {"fileSize": max(0, int(written)), "checksum": checksum}},
+                )
 
             print(f"[Cache] Complete: {file_id} ({written:,} bytes, checksum: {checksum})", flush=True)
 
@@ -4111,6 +5004,22 @@ async def list_cached_files(user: dict = Depends(require_admin)):
     return result
 
 
+def _read_and_hash_cache_file(path: str) -> tuple[int, Optional[str]]:
+    """Compute file byte size and SHA-256 checksum incrementally without loading whole file into RAM."""
+    size = os.path.getsize(path)
+    hasher = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+        return size, hasher.hexdigest()
+    except Exception:
+        return size, None
+
+
 @app.get("/api/drive/cache/{file_id}")
 async def get_cache_status(file_id: str, user: dict = Depends(get_current_user)):
     """Return the current download/cache status for a single Drive file."""
@@ -4118,14 +5027,8 @@ async def get_cache_status(file_id: str, user: dict = Depends(get_current_user))
     if not info:
         # Also check if the file already exists on disk from a previous run
         path = _cache_path(file_id)
-        if os.path.exists(path):
-            size = os.path.getsize(path)
-            # Calculate checksum
-            try:
-                with open(path, "rb") as f:
-                    chk = hashlib.sha256(f.read()).hexdigest()
-            except Exception:
-                chk = None
+        if await asyncio.to_thread(os.path.exists, path):
+            size, chk = await asyncio.to_thread(_read_and_hash_cache_file, path)
             with _cache_lock:
                 drive_cache_db[file_id] = {
                     "status": "complete",
@@ -4216,7 +5119,8 @@ class StompConnection:
         self.username = None
         self.user_id = None
         self.room_code = None
-        self.subscriptions = {} # subscription_id -> destination
+        self.room_codes: Set[str] = set()
+        self.subscriptions = {}  # subscription_id -> destination
 
 def match_destination(subscription: str, target: str) -> bool:
     if subscription == target:
@@ -4271,6 +5175,8 @@ class StompRoomManager:
     def remove_member(self, room_code: str, username: str):
         if room_code in self.room_members:
             self.room_members[room_code].discard(username)
+            if not self.room_members[room_code]:
+                self.room_members.pop(room_code, None)
 
     def get_members(self, room_code: str) -> set:
         return self.room_members.get(room_code, set())
@@ -4286,12 +5192,49 @@ class StompRoomManager:
             return 0.0
         return sum(lats) / len(lats)
 
+    async def send_to_connection(self, conn: StompConnection, destination: str, body: str, headers: dict = None):
+        extra_headers = headers or {}
+        for sub_id, sub_dest in list(conn.subscriptions.items()):
+            if match_destination(sub_dest, destination):
+                msg_headers = {
+                    "subscription": sub_id,
+                    "message-id": f"msg-{id(conn)}-{int(time.time()*1000)}",
+                    "destination": destination,
+                    "content-type": "application/json",
+                }
+                msg_headers.update(extra_headers)
+                frame = make_stomp_frame("MESSAGE", msg_headers, body)
+                try:
+                    await conn.websocket.send_text(frame)
+                except Exception:
+                    pass
+
+    async def close_room_connections(self, room_code: str) -> None:
+        self.room_members.pop(room_code, None)
+        self.peak_users.pop(room_code, None)
+        self.latencies.pop(room_code, None)
+        prefix = f"/topic/room/{room_code}/"
+        for conn in list(self.connections.values()):
+            removed_sub = False
+            for sid in [k for k, v in conn.subscriptions.items() if v.startswith(prefix)]:
+                del conn.subscriptions[sid]
+                removed_sub = True
+            had_room = room_code in conn.room_codes or conn.room_code == room_code
+            conn.room_codes.discard(room_code)
+            if conn.room_code == room_code:
+                conn.room_code = next(iter(conn.room_codes), None)
+            if (removed_sub or had_room) and not conn.subscriptions and not conn.room_codes:
+                try:
+                    await conn.websocket.close(code=1000)
+                except Exception:
+                    pass
+
     async def broadcast(self, destination: str, body: str, headers: dict = None):
         if headers is None:
             headers = {}
             
         for conn in list(self.connections.values()):
-            for sub_id, sub_dest in conn.subscriptions.items():
+            for sub_id, sub_dest in list(conn.subscriptions.items()):
                 if match_destination(sub_dest, destination):
                     msg_headers = {
                         "subscription": sub_id,
@@ -4305,6 +5248,78 @@ class StompRoomManager:
                         await conn.websocket.send_text(frame)
                     except Exception:
                         pass
+
+
+async def _handle_stomp_member_departed(
+    room_code: str,
+    conn_obj: StompConnection,
+    mongo_db,
+    *,
+    fallback_room_doc: Optional[dict] = None,
+) -> None:
+    """Cleanly transition room presence and auto-pause controller playback on last STOMP tab departure."""
+    if not room_code or not conn_obj.username:
+        return
+    username = conn_obj.username
+    has_other_tab = any(
+        other is not conn_obj
+        and other.username == username
+        and (room_code in other.room_codes or other.room_code == room_code)
+        for other in room_manager.connections.values()
+    )
+    if has_other_tab:
+        return
+
+    was_connected = username in room_manager.get_members(room_code)
+    room_manager.remove_member(room_code, username)
+    ready_bucket = viewer_ready_db.get(room_code)
+    if ready_bucket is not None:
+        ready_bucket.pop(username, None)
+        if not ready_bucket:
+            viewer_ready_db.pop(room_code, None)
+
+    await browser_control_plane.handle_user_disconnected(room_code, username)
+    if mongo_db is not None:
+        await RoomMembershipRepository(mongo_db).set_connection_status(
+            room_code=room_code, username=username, status="OFFLINE"
+        )
+        await _pause_room_playback_on_controller_disconnect(room_code, username, mongo_db)
+
+        latest_room = await RoomRepository(mongo_db).get_by_code(room_code) or fallback_room_doc
+        creator_username = ((latest_room or {}).get("creator") or {}).get("username") or ""
+        if creator_username and creator_username == username:
+            # The host owns the room lifecycle. When the last host tab disconnects,
+            # destroy the session so it cannot be listed or joined later.
+            await _close_room_runtime(room_code, username, mongo_db)
+            await RoomMembershipRepository(mongo_db).delete_by_room_code(room_code)
+            await RoomRepository(mongo_db).delete_by_code(room_code)
+            return
+
+    if was_connected:
+        leave_msg = {
+            "sender": "System",
+            "content": f"{username} left the room",
+            "type": "LEAVE",
+            "timestamp": datetime.now().isoformat(),
+        }
+        await room_manager.broadcast(f"/topic/room/{room_code}/chat", json.dumps(leave_msg))
+        if mongo_db is not None:
+            latest_room = await RoomRepository(mongo_db).get_by_code(room_code) or fallback_room_doc
+            if latest_room and bool(latest_room.get("active", True)):
+                await _broadcast_room_state(
+                    latest_room,
+                    mongo_db,
+                    event_type="ROOM_MEMBER_DISCONNECTED",
+                    actor_username=username,
+                    target_username=username,
+                    message=f"{username} disconnected from the room.",
+                )
+            else:
+                members = list(room_manager.get_members(room_code))
+                await room_manager.broadcast(f"/topic/room/{room_code}/participants", json.dumps(members))
+        else:
+            members = list(room_manager.get_members(room_code))
+            await room_manager.broadcast(f"/topic/room/{room_code}/participants", json.dumps(members))
 
 room_manager = StompRoomManager()
 
@@ -4326,7 +5341,6 @@ async def websocket_endpoint(websocket: WebSocket):
     try:
         while True:
             data = await websocket.receive_text()
-            print(f"[WS] Received raw data: {repr(data)}", flush=True)
             if not data.strip():
                 # STOMP heartbeat
                 continue
@@ -4367,7 +5381,8 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 resp = make_stomp_frame("CONNECTED", {
                     "version": "1.1",
-                    "heart-beat": "0,0"
+                    "heart-beat": "10000,10000",
+                    "server-time": str(int(time.time() * 1000)),
                 })
                 await websocket.send_text(resp)
 
@@ -4411,6 +5426,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 if sub_id and dest:
                     conn.subscriptions[sub_id] = dest
+                    conn.room_codes.add(sub_room_code)
 
             elif cmd == "UNSUBSCRIBE":
                 sub_id = headers.get("id")
@@ -4445,9 +5461,11 @@ async def websocket_endpoint(websocket: WebSocket):
                     continue
 
                 conn.room_code = room_code
+                conn.room_codes.add(room_code)
 
                 if action == "join":
                     if conn.username:
+                        already_connected = conn.username in room_manager.get_members(room_code)
                         room_manager.add_member(room_code, conn.username)
                         mongo_db = get_mongo_database()
                         if mongo_db is not None:
@@ -4455,13 +5473,14 @@ async def websocket_endpoint(websocket: WebSocket):
                                 room_code=room_code, username=conn.username, status="ACTIVE"
                             )
 
-                        join_msg = {
-                            "sender": "System",
-                            "content": f"{conn.username} joined the room",
-                            "type": "JOIN",
-                            "timestamp": datetime.now().isoformat(),
-                        }
-                        await room_manager.broadcast(f"/topic/room/{room_code}/chat", json.dumps(join_msg))
+                        if not already_connected:
+                            join_msg = {
+                                "sender": "System",
+                                "content": f"{conn.username} joined the room",
+                                "type": "JOIN",
+                                "timestamp": datetime.now().isoformat(),
+                            }
+                            await room_manager.broadcast(f"/topic/room/{room_code}/chat", json.dumps(join_msg))
 
                         if mongo_db is not None:
                             await _broadcast_room_state(
@@ -4478,66 +5497,44 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 elif action == "leave":
                     if conn.username:
-                        was_connected = conn.username in room_manager.get_members(room_code)
-                        has_other_tab = any(
-                            other is not conn and other.username == conn.username and other.room_code == room_code
-                            for other in room_manager.connections.values()
+                        mongo_db = get_mongo_database()
+                        await _handle_stomp_member_departed(
+                            room_code,
+                            conn,
+                            mongo_db,
+                            fallback_room_doc=room_doc,
                         )
-                        if not has_other_tab:
-                            room_manager.remove_member(room_code, conn.username)
-                            await browser_control_plane.handle_user_disconnected(room_code, conn.username)
-                            mongo_db = get_mongo_database()
-                            if mongo_db is not None:
-                                await RoomMembershipRepository(mongo_db).set_connection_status(
-                                    room_code=room_code, username=conn.username, status="OFFLINE"
-                                )
-                            if was_connected:
-                                leave_msg = {
-                                    "sender": "System",
-                                    "content": f"{conn.username} left the room",
-                                    "type": "LEAVE",
-                                    "timestamp": datetime.now().isoformat(),
-                                }
-                                await room_manager.broadcast(f"/topic/room/{room_code}/chat", json.dumps(leave_msg))
-                                if mongo_db is not None:
-                                    await _broadcast_room_state(
-                                        room_doc,
-                                        mongo_db,
-                                        event_type="ROOM_MEMBER_DISCONNECTED",
-                                        actor_username=conn.username,
-                                        target_username=conn.username,
-                                        message=f"{conn.username} disconnected from the room.",
-                                    )
-                                else:
-                                    members = list(room_manager.get_members(room_code))
-                                    await room_manager.broadcast(f"/topic/room/{room_code}/participants", json.dumps(members))
-                        conn.room_code = None
+                        conn.room_codes.discard(room_code)
+                        if conn.room_code == room_code:
+                            conn.room_code = next(iter(conn.room_codes), None)
                 elif action == "chat":
                     if conn.username:
+                        mongo_db = get_mongo_database()
+                        if mongo_db is None:
+                            err_frame = make_stomp_frame(
+                                "ERROR",
+                                {"message": "MongoDB chat database is unavailable"},
+                            )
+                            await websocket.send_text(err_frame)
+                            continue
                         try:
                             msg_data = json.loads(body)
                         except Exception:
                             msg_data = {"content": body}
-                            
-                        with db_session() as db:
-                            new_msg = models.ChatMessage(
-                                room_code=room_code,
-                                sender=conn.username,
-                                content=msg_data.get("content", ""),
-                                type=msg_data.get("type", "TEXT")
-                            )
-                            db.add(new_msg)
-                            db.flush()
-                            
-                            saved_msg = {
-                                "id": new_msg.id,
-                                "sender": new_msg.sender,
-                                "content": new_msg.content,
-                                "type": new_msg.type,
-                                "timestamp": new_msg.timestamp
-                            }
-                            db.commit()
-                        
+
+                        raw_type = str(msg_data.get("type") or "TEXT").strip().upper()
+                        msg_type = raw_type if raw_type in VALID_CHAT_TYPES else "TEXT"
+                        content = str(msg_data.get("content") or "")
+
+                        chat_doc = await ChatMessageRepository(mongo_db).create_message(
+                            room_id=room_doc["_id"],
+                            room_code=room_code,
+                            sender=conn.username,
+                            content=content,
+                            msg_type=msg_type,
+                            sender_id=conn.user_id,
+                        )
+                        saved_msg = ChatMessageRepository.serialize_message(chat_doc)
                         await room_manager.broadcast(f"/topic/room/{room_code}/chat", json.dumps(saved_msg))
                         
                 elif action == "sync":
@@ -4571,33 +5568,51 @@ async def websocket_endpoint(websocket: WebSocket):
                                 "playbackRate": live["playbackRate"],
                                 "updated_at": now_ms,
                                 "serverTimestamp": now_ms,
+                                "syncSeq": live["syncSeq"],
                                 "controller_user_id": live["lastUpdatedById"],
                                 "controllerUsername": live["controllerUsername"] or creator_username,
                                 "targetUsername": conn.username,
                             }
-                            await room_manager.broadcast(
+                            await room_manager.send_to_connection(
+                                conn,
                                 f"/topic/room/{room_code}/sync",
                                 json.dumps(sync_state_payload),
                             )
                             continue
 
                         if action_type == "TIME_HEARTBEAT":
-                            is_hb_ctrl = RoomRepository.is_creator(room_doc, conn.user_id)
-                            if not is_hb_ctrl and mongo_db is not None:
-                                is_hb_ctrl = await RoomMembershipRepository(mongo_db).has_full_access(
-                                    room_code=room_code, username=conn.username
-                                )
+                            active_controller = runtime.get("controllerUsername") or creator_username
+                            controller_online = active_controller in room_manager.get_members(room_code)
+                            is_hb_ctrl = conn.username == active_controller
+                            if not is_hb_ctrl and not controller_online:
+                                is_hb_ctrl = RoomRepository.is_creator(room_doc, conn.user_id)
+                                if not is_hb_ctrl and mongo_db is not None:
+                                    is_hb_ctrl = await RoomMembershipRepository(mongo_db).has_full_access(
+                                        room_code=room_code, username=conn.username
+                                    )
                             if is_hb_ctrl:
                                 try:
-                                    hb_time = max(0.0, float(msg_data.get("currentTime", 0.0) or 0.0))
+                                    hb_time = _parse_finite_float(
+                                        msg_data.get("currentTime"), default=0.0, min_val=0.0, strict=True
+                                    )
+                                    hb_rate = _parse_finite_float(
+                                        msg_data.get("playbackRate"),
+                                        default=float(runtime.get("playbackRate", 1.0) or 1.0),
+                                        min_val=0.25,
+                                        max_val=4.0,
+                                        strict=True,
+                                    )
                                 except (TypeError, ValueError):
-                                    hb_time = 0.0
-                                try:
-                                    hb_rate = max(0.25, min(float(msg_data.get("playbackRate", runtime.get("playbackRate", 1.0)) or 1.0), 4.0))
-                                except (TypeError, ValueError):
-                                    hb_rate = 1.0
+                                    err_frame = make_stomp_frame(
+                                        "ERROR",
+                                        {"message": "Invalid numeric TIME_HEARTBEAT payload"},
+                                    )
+                                    await websocket.send_text(err_frame)
+                                    continue
+
                                 playback = room_doc.get("playbackState") or {}
                                 hb_playing = bool(msg_data.get("playing")) if "playing" in msg_data else bool(playback.get("playing", False))
+                                seq = _next_sync_seq(room_code)
                                 room_playback_runtime[room_code] = {
                                     "currentTime": hb_time,
                                     "playing": hb_playing,
@@ -4605,6 +5620,7 @@ async def websocket_endpoint(websocket: WebSocket):
                                     "provider": msg_data.get("provider") or runtime.get("provider"),
                                     "fileId": msg_data.get("fileId") or runtime.get("fileId"),
                                     "updatedAtMs": now_ms,
+                                    "syncSeq": seq,
                                     "controllerUsername": conn.username,
                                 }
                             continue
@@ -4633,6 +5649,17 @@ async def websocket_endpoint(websocket: WebSocket):
 
                         # Viewers reporting individual BUFFERING/PLAYBACK_ERROR never pause the entire room
                         if action_type in {"BUFFERING", "PLAYBACK_ERROR"} and not has_control:
+                            try:
+                                buf_time = _parse_finite_float(
+                                    msg_data.get("currentTime"), default=0.0, min_val=0.0, strict=True
+                                )
+                            except (TypeError, ValueError):
+                                err_frame = make_stomp_frame(
+                                    "ERROR",
+                                    {"message": "Invalid numeric sync payload"},
+                                )
+                                await websocket.send_text(err_frame)
+                                continue
                             await room_manager.broadcast(
                                 f"/topic/room/{room_code}/sync",
                                 json.dumps(
@@ -4640,7 +5667,7 @@ async def websocket_endpoint(websocket: WebSocket):
                                         "action": action_type,
                                         "sender": conn.username,
                                         "isController": False,
-                                        "currentTime": float(msg_data.get("currentTime", 0.0) or 0.0),
+                                        "currentTime": buf_time,
                                         "reason": msg_data.get("reason"),
                                         "serverTimestamp": now_ms,
                                     }
@@ -4656,18 +5683,30 @@ async def websocket_endpoint(websocket: WebSocket):
                             await websocket.send_text(err_frame)
                             continue
 
-                        client_time = msg_data.get("clientTime")
-                        if client_time:
-                            latency = now_ms - int(client_time)
-                            if latency > 0:
-                                room_manager.record_latency(room_code, latency)
-
-                        current_time = float(msg_data.get("currentTime", 0.0) or 0.0)
                         try:
-                            playback_rate = float(msg_data.get("playbackRate", runtime.get("playbackRate", 1.0)) or 1.0)
-                            playback_rate = max(0.25, min(playback_rate, 4.0))
+                            current_time = _parse_finite_float(
+                                msg_data.get("currentTime"), default=0.0, min_val=0.0, strict=True
+                            )
+                            playback_rate = _parse_finite_float(
+                                msg_data.get("playbackRate"),
+                                default=float(runtime.get("playbackRate", 1.0) or 1.0),
+                                min_val=0.25,
+                                max_val=4.0,
+                                strict=True,
+                            )
                         except (TypeError, ValueError):
-                            playback_rate = 1.0
+                            err_frame = make_stomp_frame(
+                                "ERROR",
+                                {"message": "Invalid numeric playback sync payload"},
+                            )
+                            await websocket.send_text(err_frame)
+                            continue
+
+                        client_time = _parse_finite_int(msg_data.get("clientTime"))
+                        if client_time is not None:
+                            latency = now_ms - client_time
+                            if 0 < latency < 120000:
+                                room_manager.record_latency(room_code, latency)
 
                         if mongo_db is None:
                             err_frame = make_stomp_frame(
@@ -4697,6 +5736,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
                         updated_playback = updated_room.get("playbackState") or {}
                         is_playing = bool(updated_playback.get("playing", False))
+                        seq = _next_sync_seq(room_code)
                         room_playback_runtime[room_code] = {
                             "currentTime": current_time,
                             "playing": is_playing,
@@ -4704,6 +5744,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             "provider": msg_data.get("provider") or runtime.get("provider"),
                             "fileId": msg_data.get("fileId") or runtime.get("fileId"),
                             "updatedAtMs": now_ms,
+                            "syncSeq": seq,
                             "controllerUsername": conn.username,
                         }
 
@@ -4713,10 +5754,11 @@ async def websocket_endpoint(websocket: WebSocket):
                         msg_data["controllerUsername"] = conn.username
                         msg_data["isController"] = True
                         msg_data["playing"] = is_playing
+                        msg_data["currentTime"] = current_time
                         msg_data["playbackRate"] = playback_rate
                         msg_data["serverTimestamp"] = now_ms
+                        msg_data["syncSeq"] = seq
                         msg_data["status"] = "playing" if is_playing else "paused"
-                        msg_data["current_time"] = current_time
                         msg_data["updated_at"] = now_ms
                         await room_manager.broadcast(f"/topic/room/{room_code}/sync", json.dumps(msg_data))
                         
@@ -4790,7 +5832,17 @@ async def websocket_endpoint(websocket: WebSocket):
                             msg_data = {}
  
                         is_ready = bool(msg_data.get("isReady", False))
-                        buffered = float(msg_data.get("bufferedSeconds", 0.0))
+                        try:
+                            buffered = _parse_finite_float(
+                                msg_data.get("bufferedSeconds"), default=0.0, min_val=0.0, strict=True
+                            )
+                        except (TypeError, ValueError):
+                            err_frame = make_stomp_frame(
+                                "ERROR",
+                                {"message": "Invalid numeric bufferedSeconds value"},
+                            )
+                            await websocket.send_text(err_frame)
+                            continue
                         _READY_THRESHOLD = 5.0
                         
                         ready_val = 10.0 if (is_ready or buffered >= _READY_THRESHOLD) else 0.0
@@ -4908,45 +5960,13 @@ async def websocket_endpoint(websocket: WebSocket):
             if websocket in room_manager.connections:
                 c = room_manager.connections[websocket]
                 del room_manager.connections[websocket]
-                if c.username and c.room_code:
-                    has_other_tab = any(
-                        other.username == c.username and other.room_code == c.room_code
-                        for other in room_manager.connections.values()
-                    )
-                    was_connected = c.username in room_manager.get_members(c.room_code)
-                    if not has_other_tab:
-                        room_manager.remove_member(c.room_code, c.username)
-                        await browser_control_plane.handle_user_disconnected(c.room_code, c.username)
-                        mongo_db = get_mongo_database()
-                        if mongo_db is not None:
-                            await RoomMembershipRepository(mongo_db).set_connection_status(
-                                room_code=c.room_code, username=c.username, status="OFFLINE"
-                            )
-                        if was_connected:
-                            leave_msg = {
-                                "sender": "System",
-                                "content": f"{c.username} left the room",
-                                "type": "LEAVE",
-                                "timestamp": datetime.now().isoformat(),
-                            }
-                            await room_manager.broadcast(f"/topic/room/{c.room_code}/chat", json.dumps(leave_msg))
-                            if mongo_db is not None:
-                                disconnected_room = await RoomRepository(mongo_db).get_by_code(c.room_code)
-                                if disconnected_room and bool(disconnected_room.get("active", True)):
-                                    await _broadcast_room_state(
-                                        disconnected_room,
-                                        mongo_db,
-                                        event_type="ROOM_MEMBER_DISCONNECTED",
-                                        actor_username=c.username,
-                                        target_username=c.username,
-                                        message=f"{c.username} disconnected from the room.",
-                                    )
-                                else:
-                                    members = list(room_manager.get_members(c.room_code))
-                                    await room_manager.broadcast(f"/topic/room/{c.room_code}/participants", json.dumps(members))
-                            else:
-                                members = list(room_manager.get_members(c.room_code))
-                                await room_manager.broadcast(f"/topic/room/{c.room_code}/participants", json.dumps(members))
+                departed_rooms = set(c.room_codes)
+                if c.room_code:
+                    departed_rooms.add(c.room_code)
+                if c.username and departed_rooms:
+                    mongo_db = get_mongo_database()
+                    for departed_code in list(departed_rooms):
+                        await _handle_stomp_member_departed(departed_code, c, mongo_db)
 
 
 app.include_router(

@@ -49,8 +49,24 @@ def _set_nested(doc: dict[str, Any], dotted_key: str, value: Any) -> None:
     cur[parts[-1]] = copy.deepcopy(value)
 
 
+def _matches_bson_type(val: Any, expected_type: Any) -> bool:
+    if expected_type == "string":
+        return isinstance(val, str)
+    if expected_type == "objectId":
+        return isinstance(val, ObjectId)
+    if expected_type == "number":
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+    if expected_type == "bool":
+        return isinstance(val, bool)
+    return True
+
+
 def _matches_filter(doc: dict[str, Any], query: dict[str, Any]) -> bool:
     for key, expected in query.items():
+        if key == "$or" and isinstance(expected, list):
+            if not any(_matches_filter(doc, sub) for sub in expected):
+                return False
+            continue
         actual = _get_nested(doc, key)
         if isinstance(expected, dict):
             if "$regex" in expected:
@@ -69,6 +85,10 @@ def _matches_filter(doc: dict[str, Any], query: dict[str, Any]) -> bool:
                 elif op == "$lt" and (actual is None or actual >= cmp_val):
                     matched = False
                 elif op == "$ne" and actual == cmp_val:
+                    matched = False
+                elif op == "$in" and actual not in cmp_val:
+                    matched = False
+                elif op == "$type" and not _matches_bson_type(actual, cmp_val):
                     matched = False
             if not matched:
                 return False
@@ -108,6 +128,22 @@ class _UpdateResult:
         self.modified_count = modified_count
 
 
+def _sort_key_value(val: Any) -> tuple[int, Any]:
+    if val is None:
+        return (0, "")
+    if isinstance(val, bool):
+        return (1, int(val))
+    if isinstance(val, (int, float)):
+        return (2, float(val))
+    if isinstance(val, str):
+        return (3, val)
+    if isinstance(val, datetime):
+        return (4, val if val.tzinfo else val.replace(tzinfo=timezone.utc))
+    if isinstance(val, ObjectId):
+        return (5, str(val))
+    return (6, str(val))
+
+
 class _AsyncCursor:
     def __init__(self, docs: list[dict[str, Any]]) -> None:
         self._docs = list(docs)
@@ -125,7 +161,7 @@ class _AsyncCursor:
     def __aiter__(self):
         items = list(self._docs)
         for field, direction in reversed(self._sort_spec):
-            items.sort(key=lambda d: _get_nested(d, field), reverse=(direction == DESCENDING))
+            items.sort(key=lambda d: _sort_key_value(_get_nested(d, field)), reverse=(direction == DESCENDING))
         if self._limit is not None and self._limit > 0:
             items = items[: self._limit]
         self._iter = iter(items)

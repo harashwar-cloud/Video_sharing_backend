@@ -394,7 +394,7 @@ async def test_stomp_kick_deactivates_mongodb_membership_blocks_future_messages_
 
 
 def test_sqlite_chat_persistence_requires_mongodb_membership(stomp_env):
-    client, main_mod, models_mod, _ = stomp_env
+    client, main_mod, models_mod, mock_mongo_db = stomp_env
     tok_host = _register_and_login(client, "chat_host")
     tok_rogue = _register_and_login(client, "chat_rogue")
 
@@ -420,7 +420,7 @@ def test_sqlite_chat_persistence_requires_mongodb_membership(stomp_env):
         )
         assert ws_rogue.receive_text().startswith("ERROR")
 
-    # Host CAN send STOMP chat and it persists in SQLite ChatMessage
+    # Host CAN send STOMP chat and it persists in MongoDB chat_messages (SQLite remains untouched)
     with client.websocket_connect("/ws-sync/websocket") as ws_host:
         ws_host.send_text(_stomp_frame("CONNECT", {"accept-version": "1.1", "Authorization": f"Bearer {tok_host}"}))
         assert ws_host.receive_text().startswith("CONNECTED")
@@ -429,20 +429,23 @@ def test_sqlite_chat_persistence_requires_mongodb_membership(stomp_env):
             _stomp_frame(
                 "SEND",
                 {"destination": f"/app/room/{code}/chat"},
-                json.dumps({"content": "sqlite backed message", "type": "TEXT"}),
+                json.dumps({"content": "mongodb backed message", "type": "TEXT"}),
             )
         )
         msg_cmd, _, msg_body = _parse_frame(ws_host.receive_text())
         assert msg_cmd == "MESSAGE"
-        assert json.loads(msg_body)["content"] == "sqlite backed message"
+        assert json.loads(msg_body)["content"] == "mongodb backed message"
 
     with main_mod.db_session() as db:
-        saved = db.query(models_mod.ChatMessage).filter_by(room_code=code).all()
-        assert len(saved) == 1
-        assert saved[0].content == "sqlite backed message"
-        assert saved[0].sender == "chat_host"
+        assert db.query(models_mod.ChatMessage).filter_by(room_code=code).count() == 0
+
+    saved_mongo = mock_mongo_db["chat_messages"].docs
+    assert len(saved_mongo) == 1
+    assert saved_mongo[0]["roomCode"] == code
+    assert saved_mongo[0]["content"] == "mongodb backed message"
+    assert saved_mongo[0]["sender"] == "chat_host"
 
     hist = client.get(f"/api/rooms/{code}/chat-history", headers={"Authorization": f"Bearer {tok_host}"})
     assert hist.status_code == 200
     assert len(hist.json()) == 1
-    assert hist.json()[0]["content"] == "sqlite backed message"
+    assert hist.json()[0]["content"] == "mongodb backed message"

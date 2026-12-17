@@ -220,6 +220,10 @@ class RoomMembershipRepository:
             },
         )
 
+    async def delete_by_room_code(self, room_code: str) -> None:
+        """Remove memberships after a room session is permanently destroyed."""
+        await self.collection.delete_many({"roomCode": room_code})
+
     async def get_membership(self, *, room_code: str, username: str) -> dict[str, Any] | None:
         return await self.collection.find_one({"roomCode": room_code, "username": username})
 
@@ -315,3 +319,17 @@ class RoomMembershipRepository:
             query["active"] = True
         cursor = self.collection.find(query)
         return [doc async for doc in cursor]
+
+    async def get_user_active_room_codes(self, username: str) -> set[str]:
+        clean = (username or "").strip()
+        if not clean:
+            return set()
+        cursor = self.collection.find(
+            {"username": clean, "active": True},
+            projection={"roomCode": 1},
+        )
+        return {
+            str(doc["roomCode"]).upper()
+            async for doc in cursor
+            if doc.get("roomCode")
+        }

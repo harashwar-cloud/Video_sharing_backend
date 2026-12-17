@@ -153,6 +153,14 @@ def get_drive_oauth_config() -> DriveOAuthConfig:
     )
 
 
+def _is_production_env() -> bool:
+    return (
+        os.getenv("RENDER", "").lower() == "true"
+        or os.getenv("ENVIRONMENT", "").lower() == "production"
+        or os.getenv("PRODUCTION", "").lower() == "true"
+    )
+
+
 def _get_fernet() -> Fernet:
     raw_key = (os.getenv("GOOGLE_TOKEN_ENCRYPTION_KEY") or "").strip()
     if raw_key:
@@ -162,12 +170,7 @@ def _get_fernet() -> Fernet:
             derived = base64.urlsafe_b64encode(hashlib.sha256(raw_key.encode("utf-8")).digest())
             return Fernet(derived)
 
-    is_prod = (
-        os.getenv("RENDER", "").lower() == "true"
-        or os.getenv("ENVIRONMENT", "").lower() == "production"
-        or os.getenv("PRODUCTION", "").lower() == "true"
-    )
-    if is_prod:
+    if _is_production_env():
         raise DriveConfigurationError(
             "GOOGLE_TOKEN_ENCRYPTION_KEY must be configured in production before storing Google Drive tokens."
         )
@@ -233,13 +236,56 @@ def _sweep_expired_states() -> None:
 
 
 def _state_signing_secret() -> bytes:
-    secret = os.getenv("JWT_SECRET", "movbee-oauth-state-signing-key")
+    secret = (os.getenv("JWT_SECRET") or "").strip()
+    if not secret or secret.startswith("SyncStreamSecretKeyMust"):
+        if _is_production_env():
+            raise DriveConfigurationError("JWT_SECRET must be configured in production.")
+        secret = secret or "movbee-oauth-state-signing-key"
     return f"gdrive-oauth-state:{secret}".encode("utf-8")
 
 
 def _sign_state_jti(jti: str, user_id: str) -> str:
     mac = hmac.new(_state_signing_secret(), f"{jti}:{user_id}".encode("utf-8"), hashlib.sha256).digest()
     return base64.urlsafe_b64encode(mac).rstrip(b"=").decode("utf-8")
+
+
+def sign_oauth_user_cookie(state: str, user_id: str) -> str:
+    """Create an HttpOnly session-binding token tying a browser OAuth flow to its initiating user."""
+    clean_state = (state or "").strip()
+    jti = clean_state.split(".", 1)[0] if "." in clean_state else ""
+    if not jti or not user_id:
+        raise DriveAuthorizationError("Cannot bind Google Drive OAuth session.")
+    mac = hmac.new(
+        _state_signing_secret(),
+        f"oauth-browser:{jti}:{user_id}".encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    sig = base64.urlsafe_b64encode(mac).rstrip(b"=").decode("utf-8")
+    return f"{user_id}.{jti}.{sig}"
+
+
+def verify_oauth_user_cookie(cookie_value: str | None, state: str) -> str:
+    """Verify the HttpOnly OAuth initiator cookie against the callback state and return expected user_id."""
+    clean_cookie = (cookie_value or "").strip()
+    clean_state = (state or "").strip()
+    if not clean_cookie or "." not in clean_state:
+        raise DriveAuthorizationError("Missing or invalid Google Drive OAuth browser session. Please reconnect from Movbee.")
+    parts = clean_cookie.split(".", 2)
+    if len(parts) != 3:
+        raise DriveAuthorizationError("Invalid Google Drive OAuth session cookie.")
+    cookie_uid, cookie_jti, cookie_sig = parts
+    state_jti = clean_state.split(".", 1)[0]
+    if not cookie_uid or not hmac.compare_digest(cookie_jti, state_jti):
+        raise DriveAuthorizationError("Google Drive OAuth session mismatch. Please restart connecting your account.")
+    mac = hmac.new(
+        _state_signing_secret(),
+        f"oauth-browser:{cookie_jti}:{cookie_uid}".encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    expected_sig = base64.urlsafe_b64encode(mac).rstrip(b"=").decode("utf-8")
+    if not hmac.compare_digest(cookie_sig, expected_sig):
+        raise DriveAuthorizationError("Invalid Google Drive OAuth browser session signature.")
+    return cookie_uid
 
 
 def build_google_drive_oauth_url(
@@ -420,8 +466,10 @@ async def verify_and_encrypt_gis_drive_token(
             raise DriveAuthorizationError("Google did not recognize the Drive authorization token. Please try again.")
         info_data = info_resp.json()
 
+        if not cfg.client_id:
+            raise DriveConfigurationError("Google Drive OAuth client ID is not configured on the backend.")
         token_aud = (info_data.get("azp") or info_data.get("aud") or "").strip()
-        if cfg.client_id and token_aud and token_aud != cfg.client_id:
+        if not token_aud or token_aud != cfg.client_id:
             raise DriveAuthorizationError("Google Drive authorization belongs to a different OAuth client.")
 
         raw_scope = str(info_data.get("scope") or "")
@@ -668,7 +716,12 @@ def classify_drive_video_metadata(meta: dict[str, Any]) -> dict[str, Any]:
 
     is_hls = mime in HLS_MANIFEST_MIME_TYPES or ext == "m3u8"
     is_dash = mime in DASH_MANIFEST_MIME_TYPES or ext == "mpd"
-    is_supported = mime.startswith("video/") or is_hls or is_dash or ext in SUPPORTED_VIDEO_EXTENSIONS
+    # If filename carries a real extension, it MUST be a supported video/manifest extension
+    # even when upstream mistakenly reports video/* or application/octet-stream.
+    has_disallowed_ext = bool(ext and len(ext) <= 8 and ext.isalnum() and ext not in SUPPORTED_VIDEO_EXTENSIONS)
+    is_supported = (not has_disallowed_ext) and (
+        mime.startswith("video/") or is_hls or is_dash or ext in SUPPORTED_VIDEO_EXTENSIONS
+    )
 
     media_meta = meta.get("videoMediaMetadata") or {}
     width = int(media_meta.get("width") or 0) or None
@@ -676,7 +729,7 @@ def classify_drive_video_metadata(meta: dict[str, Any]) -> dict[str, Any]:
     duration_millis = int(media_meta.get("durationMillis") or 0) or None
     resolution = f"{width}x{height}" if (width and height) else None
 
-    playable_in_html5 = (
+    playable_in_html5 = is_supported and (
         mime in HTML5_NATIVE_VIDEO_MIME_TYPES
         or ext in HTML5_SAFE_EXTENSIONS
         or is_hls
@@ -1267,8 +1320,13 @@ async def stream_drive_file_range(
         "Cache-Control": "no-store, private",
         "X-Content-Type-Options": "nosniff",
     }
-    ct = upstream_resp.headers.get("content-type")
-    out_headers["Content-Type"] = ct if (ct and "text/html" not in ct.lower()) else "video/mp4"
+    ct = (upstream_resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if "text/html" in ct:
+        await stream_ctx.__aexit__(None, None, None)
+        if owns_client:
+            await client.aclose()
+        raise DriveUpstreamError("Google Drive returned an HTML page instead of a playable video stream.")
+    out_headers["Content-Type"] = ct if ct else "application/octet-stream"
     for hdr in ("Content-Length", "Content-Range"):
         val = upstream_resp.headers.get(hdr)
         if val:
@@ -1391,7 +1449,107 @@ _EXT_MIME_MAP = {
 
 def _guess_video_mime_from_name(name: str) -> str:
     ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
-    return _EXT_MIME_MAP.get(ext, "video/mp4")
+    return _EXT_MIME_MAP.get(ext, "application/octet-stream")
+
+
+_NON_VIDEO_MAGIC_PREFIXES = (
+    b"PK\x03\x04",      # ZIP / DOCX / XLSX / PPTX
+    b"PK\x05\x06",
+    b"%PDF-",           # PDF
+    b"{\\rtf",          # RTF
+    b"MZ",              # Windows PE executable
+    b"\x7fELF",         # Linux ELF binary
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",    # JPEG
+    b"GIF87a",
+    b"GIF89a",
+)
+
+
+def has_disallowed_non_video_signature(sample_bytes: bytes) -> bool:
+    """Detect clearly non-video containers (DOCX/ZIP/PDF/HTML/SVG/images/executables)."""
+    if not sample_bytes:
+        return False
+    if sample_bytes.startswith(_NON_VIDEO_MAGIC_PREFIXES):
+        return True
+    head = sample_bytes[:256].lstrip().lower()
+    if head.startswith((b"<!doctype html", b"<html", b"<svg", b"<?xml")) and b"<mpd" not in head:
+        return True
+    return False
+
+
+async def fetch_drive_thumbnail(
+    *,
+    file_id: str,
+    access_token: str | None = None,
+    api_key: str | None = None,
+    size: str = "w640",
+    max_bytes: int = 2 * 1024 * 1024,
+    http_client: httpx.AsyncClient | None = None,
+) -> tuple[str, bytes]:
+    """Fetch a Google Drive thumbnail safely (image/* only, bounded size)."""
+    clean_file_id = validate_drive_file_id(file_id)
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(timeout=15.0, follow_redirects=True)
+    try:
+        target_url = f"https://drive.google.com/thumbnail?id={clean_file_id}&sz={size}"
+        req_headers = dict(_PUBLIC_WEB_HEADERS)
+        if access_token:
+            meta_headers, meta_params, anonymous = _build_drive_headers_and_params(
+                access_token=access_token,
+                api_key=api_key,
+            )
+            meta_resp = await _drive_get_with_retry(
+                client,
+                f"{GOOGLE_DRIVE_API_BASE}/files/{clean_file_id}",
+                headers=meta_headers,
+                params={**meta_params, "fields": "thumbnailLink", "supportsAllDrives": "true"},
+                context="thumbnail",
+                anonymous=anonymous,
+            )
+            thumb_link = (meta_resp.json() or {}).get("thumbnailLink")
+            if isinstance(thumb_link, str) and thumb_link.startswith("https://"):
+                target_url = thumb_link
+                req_headers["Authorization"] = f"Bearer {access_token}"
+        elif api_key:
+            meta_headers, meta_params, anonymous = _build_drive_headers_and_params(
+                access_token=None,
+                api_key=api_key,
+            )
+            meta_resp = await _drive_get_with_retry(
+                client,
+                f"{GOOGLE_DRIVE_API_BASE}/files/{clean_file_id}",
+                headers=meta_headers,
+                params={**meta_params, "fields": "thumbnailLink", "supportsAllDrives": "true"},
+                context="thumbnail",
+                anonymous=anonymous,
+            )
+            thumb_link = (meta_resp.json() or {}).get("thumbnailLink")
+            if isinstance(thumb_link, str) and thumb_link.startswith("https://"):
+                target_url = thumb_link
+
+        async with client.stream("GET", target_url, headers=req_headers, follow_redirects=True) as resp:
+            if resp.status_code >= 400:
+                await resp.aread()
+                raise DriveNotFoundError("Google Drive thumbnail unavailable.")
+            ct = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if not ct.startswith("image/"):
+                await resp.aread()
+                raise DriveNotFoundError("Google Drive did not return an image thumbnail.")
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in resp.aiter_bytes(chunk_size=65536):
+                total += len(chunk)
+                if total > max_bytes:
+                    raise DriveValidationError("Thumbnail exceeds maximum allowed size.")
+                chunks.append(chunk)
+            data = b"".join(chunks)
+            if not data:
+                raise DriveNotFoundError("Empty thumbnail image.")
+            return ct, data
+    finally:
+        if owns_client:
+            await client.aclose()
 
 
 def _extract_filename_from_disposition(header_val: str | None) -> str | None:
@@ -1813,6 +1971,12 @@ async def _probe_public_drive_file_web(
                     file_size = int(m_total.group(1))
                 elif media_resp.headers.get("content-length") and media_resp.status_code == 200:
                     file_size = int(media_resp.headers["content-length"])
+                first_bytes = b""
+                async for chunk in media_resp.aiter_bytes(chunk_size=1024):
+                    first_bytes = chunk[:1024]
+                    break
+                if has_disallowed_non_video_signature(first_bytes):
+                    raise DriveValidationError("File content is not a supported video format.")
             finally:
                 await ctx.__aexit__(None, None, None)
         except DriveAccessDeniedError as exc:
@@ -1932,8 +2096,13 @@ async def _stream_public_drive_file_web_range(
         "Cache-Control": "no-store, private",
         "X-Content-Type-Options": "nosniff",
     }
-    ct = upstream_resp.headers.get("content-type")
-    out_headers["Content-Type"] = ct if (ct and "text/html" not in ct.lower()) else "video/mp4"
+    ct = (upstream_resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if "text/html" in ct:
+        await stream_ctx.__aexit__(None, None, None)
+        if owns_client:
+            await client.aclose()
+        raise DriveUpstreamError("Google Drive returned an HTML page instead of a playable video stream.")
+    out_headers["Content-Type"] = ct if ct else "application/octet-stream"
     for hdr in ("Content-Length", "Content-Range"):
         val = upstream_resp.headers.get(hdr)
         if val:

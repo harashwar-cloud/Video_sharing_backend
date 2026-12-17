@@ -38,7 +38,7 @@ from .room_memberships import (
 )
 from .rooms import RoomRepository
 from .users import UserRepository
-from .videos import VideoRepository, VALID_VIDEO_SOURCES
+from .videos import VideoRepository, VALID_VIDEO_SOURCES, is_playable_video_doc
 
 __all__ = [
     "AdminAuthorizationRepository",
@@ -67,6 +67,7 @@ __all__ = [
     "VideoRepository",
     "ensure_utc_datetime",
     "format_iso_utc",
+    "is_playable_video_doc",
     "normalize_email",
     "parse_object_id",
     "parse_optional_object_id",

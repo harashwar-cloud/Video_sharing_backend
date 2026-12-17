@@ -153,20 +153,19 @@ async def test_grant_and_revoke_room_full_access_lifecycle_and_isolation(full_ac
     h_a = {"Authorization": f"Bearer {tok_a}"}
     h_b = {"Authorization": f"Bearer {tok_b}"}
 
-    # Seed one video in SQLite for change-video testing
-    with main_mod.db_session() as db:
-        v = models_mod.Video(
-            title="Test Movie",
-            description="Sample",
-            source="upload",
-            local_path="test.mp4",
-            file_size=1234,
-            duration=120.0,
-            content_type="video/mp4",
-        )
-        db.add(v)
-        db.flush()
-        video_id = v.id
+    # Seed one video in MongoDB for change-video testing
+    from app.repositories import VideoRepository
+
+    vid_doc = await VideoRepository(mock_mongo_db).create_video(
+        title="Test Movie",
+        description="Sample",
+        source="upload",
+        local_path="test.mp4",
+        file_size=1234,
+        duration=120.0,
+        content_type="video/mp4",
+    )
+    video_id = str(vid_doc["_id"])
 
     # Admin creates Room 1 (protected) and Room 2 (separate room)
     room1 = client.post("/api/rooms", json={"name": "Main Theater", "password": "Secret!1"}, headers=h_admin).json()

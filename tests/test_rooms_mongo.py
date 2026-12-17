@@ -104,13 +104,14 @@ def test_room_creation_protected_unprotected_and_listing_redaction(rooms_env, ca
     client, main_mod, models_mod, mock_mongo_db = rooms_env
     tok_host = _register_and_login(client, "room_host")
 
-    # 1. Unprotected room creation
+    # 1. Room creation always enables a unique password
     r_open = client.post("/api/rooms", json={"name": "Open Room"}, headers=_headers(tok_host))
     assert r_open.status_code == 200
     open_payload = r_open.json()
     assert ObjectId.is_valid(open_payload["id"])
     assert open_payload["name"] == "Open Room"
-    assert open_payload["isPasswordProtected"] is False
+    assert open_payload["isPasswordProtected"] is True
+    assert open_payload["generatedPassword"]
     assert open_payload["active"] is True
     assert open_payload["creator"]["username"] == "room_host"
     assert "passwordHash" not in open_payload
@@ -127,7 +128,7 @@ def test_room_creation_protected_unprotected_and_listing_redaction(rooms_env, ca
     assert ObjectId.is_valid(prot_payload["id"])
     assert prot_payload["isPasswordProtected"] is True
     assert "passwordHash" not in prot_payload
-    assert secret_pw not in json.dumps(prot_payload)
+    assert prot_payload["generatedPassword"] == secret_pw
 
     # Confirm stored in MongoDB rooms + room_memberships and NEVER written to SQLite
     assert len(mock_mongo_db["rooms"].docs) == 2
@@ -257,20 +258,18 @@ async def test_hybrid_video_selection_sqlite_and_mongodb_clear_mutual_exclusion(
     client, main_mod, models_mod, mock_mongo_db = rooms_env
     tok_host = _register_and_login(client, "vid_host")
 
-    # Seed one SQLite video
-    with main_mod.db_session() as db:
-        legacy_vid = models_mod.Video(
-            title="Legacy SQLite Movie",
-            description="SQLite-backed video",
-            source="upload",
-            local_path="legacy_movie.mp4",
-            content_type="video/mp4",
-        )
-        db.add(legacy_vid)
-        db.flush()
-        legacy_vid_id = legacy_vid.id
+    # Seed one MongoDB video with numeric legacyId compatibility
+    legacy_vid = await VideoRepository(mock_mongo_db).create_video(
+        title="Legacy SQLite Movie",
+        description="Migrated video with numeric legacyId",
+        source="upload",
+        local_path="legacy_movie.mp4",
+        content_type="video/mp4",
+        legacy_id=77,
+    )
+    legacy_vid_id = 77
 
-    # Seed one MongoDB video
+    # Seed one native MongoDB video
     mongo_vid = await VideoRepository(mock_mongo_db).create_video(
         title="MongoDB Cloud Movie",
         source="upload",
@@ -283,12 +282,12 @@ async def test_hybrid_video_selection_sqlite_and_mongodb_clear_mutual_exclusion(
     code = room["code"]
     assert client.get(f"/api/rooms/{code}/analytics", headers=_headers(tok_host)).json()["playbackStatus"] == "IDLE"
 
-    # 1. Select SQLite video -> stores currentVideoLegacyId, clears currentVideoId
+    # 1. Select video by numeric legacyId -> stores currentVideoLegacyId, clears currentVideoId
     sel_legacy = client.post(
         f"/api/rooms/{code}/change-video/{legacy_vid_id}", headers=_headers(tok_host)
     )
     assert sel_legacy.status_code == 200
-    assert sel_legacy.json()["currentVideo"]["id"] == legacy_vid_id
+    assert sel_legacy.json()["currentVideo"]["id"] == str(legacy_vid["_id"])
     assert sel_legacy.json()["currentVideo"]["title"] == "Legacy SQLite Movie"
 
     doc_after_legacy = await RoomRepository(mock_mongo_db).get_by_code(code)
@@ -359,7 +358,11 @@ async def test_async_room_auth_helpers_reject_inactive_user_deactivated_member_a
 
     room = client.post("/api/rooms", json={"name": "Async Auth Room"}, headers=_headers(tok_host)).json()
     code = room["code"]
-    assert client.post(f"/api/rooms/join/{code}", headers=_headers(tok_guest)).status_code == 200
+    assert client.post(
+        f"/api/rooms/join/{code}",
+        json={"password": room["generatedPassword"]},
+        headers=_headers(tok_guest),
+    ).status_code == 200
 
     members = await main_mod.get_active_members_async(code)
     assert {"async_host", "async_guest"}.issubset(members)
@@ -429,7 +432,7 @@ async def test_creator_only_password_bypass_other_admin_rejection_and_password_m
     code = room["code"]
     assert room["isPasswordProtected"] is True
     assert "passwordHash" not in room
-    assert initial_pw not in json.dumps(room)
+    assert room["generatedPassword"] == initial_pw
 
     # 2. Creator (by MongoDB creatorId) enters own room WITHOUT password
     creator_enter = client.post(f"/api/rooms/join/{code}", headers=_headers(tok_creator))

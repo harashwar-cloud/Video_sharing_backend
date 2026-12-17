@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from bson import ObjectId
-from pymongo import ReturnDocument
+from pymongo import DESCENDING, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from .base import (
@@ -123,9 +123,11 @@ class RoomRepository:
     async def code_exists(self, code: str) -> bool:
         return (await self.collection.find_one({"code": code}, projection={"_id": 1})) is not None
 
-    async def list_rooms(self, *, active_only: bool = False) -> list[dict[str, Any]]:
+    async def list_rooms(self, *, active_only: bool = False, limit: int = 0) -> list[dict[str, Any]]:
         query: dict[str, Any] = {"active": True} if active_only else {}
-        cursor = self.collection.find(query)
+        cursor = self.collection.find(query).sort([("createdAt", DESCENDING), ("_id", DESCENDING)])
+        if limit > 0:
+            cursor = cursor.limit(int(limit))
         return [doc async for doc in cursor]
 
     async def create_room(
@@ -192,6 +194,10 @@ class RoomRepository:
         """Delete a single room strictly by ObjectId (used for compensating rollback)."""
         oid = parse_object_id(room_id)
         return await self.collection.find_one_and_delete({"_id": oid})
+
+    async def delete_by_code(self, code: str) -> dict[str, Any] | None:
+        """Permanently remove a room session by its public code."""
+        return await self.collection.find_one_and_delete({"code": code})
 
     async def set_active(self, code: str, active: bool) -> dict[str, Any] | None:
         return await self.collection.find_one_and_update(

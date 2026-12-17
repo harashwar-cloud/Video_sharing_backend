@@ -600,7 +600,7 @@ async def test_email_registration_account_type_and_admin_approval_workflow(auth_
     assert client.get("/api/admin/status", headers=viewer_headers).status_code == 403
     assert client.get("/api/admin/permission-history", headers=viewer_headers).status_code == 403
 
-    # 3. Direct Admin registration (NO invitation required) -> stays inactive until OTP -> activates as ROLE_ADMIN
+    # 3. Uninvited Admin registration -> activates ONLY as ROLE_USER with adminRequestStatus=PENDING until Admin approves
     a_reg = client.post(
         "/api/auth/register",
         json={
@@ -614,6 +614,7 @@ async def test_email_registration_account_type_and_admin_approval_workflow(auth_
     )
     assert a_reg.status_code == 200
     assert a_reg.json()["accountType"] == "ADMIN"
+    assert a_reg.json()["adminRequestStatus"] == "PENDING"
 
     # Before OTP verification: inactive, unverified, cannot log in
     stored_before = await UserRepository(mock_mongo_db).get_by_username("direct_admin_1")
@@ -632,19 +633,66 @@ async def test_email_registration_account_type_and_admin_approval_workflow(auth_
     )
     assert a_ver.status_code == 200
     assert a_ver.json()["verified"] is True
-    assert a_ver.json()["role"] == "ROLE_ADMIN"
-    assert a_ver.json()["accountType"] == "ADMIN"
-    assert a_ver.json()["message"] == "Your Admin account has been created successfully."
+    assert a_ver.json()["role"] == "ROLE_USER"
+    assert a_ver.json()["accountType"] == "VIEWER"
+    assert a_ver.json()["adminRequestStatus"] == "PENDING"
 
-    # Simplified login without expectedRole returns ROLE_ADMIN and opens Admin APIs
+    # Unapproved applicant CANNOT access Admin APIs
     a_login = client.post(
         "/api/auth/login",
         json={"identifier": "direct_admin_1", "password": "Strong!Pass2"},
     )
     assert a_login.status_code == 200
-    assert a_login.json()["role"] == "ROLE_ADMIN"
-    new_admin_headers = {"Authorization": f"Bearer {a_login.json()['token']}"}
+    assert a_login.json()["role"] == "ROLE_USER"
+    assert a_login.json()["adminRequestStatus"] == "PENDING"
+    pending_headers = {"Authorization": f"Bearer {a_login.json()['token']}"}
+    assert client.get("/api/admin/status", headers=pending_headers).status_code == 403
+
+    # Root Admin lists pending requests & approves applicant -> now ROLE_ADMIN
+    pending_list = client.get("/api/admin/requests?status=PENDING", headers=root_headers)
+    assert pending_list.status_code == 200
+    applicant_id = next(u["id"] for u in pending_list.json()["requests"] if u["username"] == "direct_admin_1")
+    assert client.post(f"/api/admin/requests/{applicant_id}/approve", headers=viewer_headers).status_code == 403
+    approved = client.post(f"/api/admin/requests/{applicant_id}/approve", headers=root_headers)
+    assert approved.status_code == 200
+    assert approved.json()["user"]["role"] == "ROLE_ADMIN"
+    assert approved.json()["user"]["adminRequestStatus"] == "APPROVED"
+
+    approved_login = client.post(
+        "/api/auth/login",
+        json={"identifier": "direct_admin_1", "password": "Strong!Pass2"},
+    )
+    assert approved_login.status_code == 200
+    assert approved_login.json()["role"] == "ROLE_ADMIN"
+    new_admin_headers = {"Authorization": f"Bearer {approved_login.json()['token']}"}
     assert client.get("/api/admin/status", headers=new_admin_headers).status_code == 200
+
+    # 3b. Invited Admin email registration -> consumes single-use invite upon OTP verification -> ROLE_ADMIN
+    inv_res = client.post(
+        "/api/admin/authorizations",
+        json={"email": "invited_admin@example.com", "expiresInHours": 24},
+        headers=root_headers,
+    )
+    assert inv_res.status_code == 200
+    inv_reg = client.post(
+        "/api/auth/register",
+        json={
+            "fullName": "Invited Admin",
+            "username": "invited_admin_1",
+            "email": "invited_admin@example.com",
+            "password": "Strong!Pass3",
+            "confirmPassword": "Strong!Pass3",
+            "accountType": "ADMIN",
+        },
+    )
+    assert inv_reg.status_code == 200
+    assert inv_reg.json()["adminRequestStatus"] is None
+    inv_ver = client.post(
+        "/api/auth/verify-email",
+        json={"email": "invited_admin@example.com", "pin": client.sent_pins["invited_admin@example.com"]},
+    )
+    assert inv_ver.status_code == 200
+    assert inv_ver.json()["role"] == "ROLE_ADMIN"
 
     # 4. Admin can search users & authorize an existing verified Viewer, while Viewer / self-promotion checks hold
     users_res = client.get("/api/admin/users?search=reg_viewer", headers=root_headers)

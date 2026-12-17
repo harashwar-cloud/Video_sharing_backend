@@ -290,6 +290,7 @@ class BrowserAudioClient:
     room_code: str
     username: str
     mode: str = "shared"  # "shared" or "private"
+    client_id: Optional[str] = None
     audio_queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=48))
     sender_task: Optional[asyncio.Task] = None
     dropped_packets: int = 0
@@ -363,6 +364,50 @@ class BrowserControlPlane:
         self.video_bytes_forwarded: int = 0
         self._last_adapt_sent_at: dict[tuple[str, bool, str], float] = {}
         self._last_be_video_drops: dict[tuple[str, bool, str], int] = {}
+        self._last_viewer_presence: dict[tuple[str, str, str], int] = {}
+
+    async def sync_viewer_presence(
+        self,
+        room_code: str,
+        mode: str = "shared",
+        owner_username: str = "",
+        force: bool = False,
+    ) -> None:
+        ws = self._worker_events_ws
+        if ws is None:
+            return
+        norm_mode = _normalize_mode(mode)
+        owner = owner_username if norm_mode == "private" else ""
+        key = (room_code, norm_mode, owner)
+        visible_count = sum(
+            1
+            for c in (self.clients.get(room_code) or set())
+            if getattr(c, "mode", "shared") == norm_mode
+            and (norm_mode != "private" or c.username == owner)
+            and not getattr(c, "telemetry_hidden", False)
+        )
+        prev = self._last_viewer_presence.get(key)
+        self._last_viewer_presence[key] = visible_count
+        should_emit = (
+            force
+            or prev is None
+            or (prev == 0 and visible_count > 0)
+            or (prev > 0 and visible_count == 0)
+        )
+        if not should_emit:
+            return
+        try:
+            await ws.send(json.dumps({
+                "type": "VIEWER_PRESENCE",
+                "roomCode": room_code,
+                "mode": norm_mode,
+                "isPrivate": norm_mode == "private",
+                "isYouTube": norm_mode == "youtube",
+                "ownerUsername": owner,
+                "visibleCount": visible_count,
+            }))
+        except Exception:
+            pass
 
     async def _maybe_send_adapt_hint(
         self,
@@ -422,7 +467,7 @@ class BrowserControlPlane:
 
     def _build_http_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
-            timeout=25.0,
+            timeout=httpx.Timeout(25.0, connect=3.0),
             limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
         )
 
@@ -951,7 +996,10 @@ class BrowserControlPlane:
                 except Exception:
                     pass
         try:
-            await self.call_worker("DELETE", f"/internal/sessions/{room_code}")
+            await asyncio.wait_for(
+                self.call_worker("DELETE", f"/internal/sessions/{room_code}"),
+                timeout=1.5,
+            )
         except Exception:
             pass
 
@@ -1219,6 +1267,7 @@ def build_browser_router(
                 "isPrivate": isPrivate,
                 "isYouTube": eff_youtube,
                 "username": user["username"] if isPrivate else "",
+                "downloadAllowedUsers": sorted(perms.download_allowed_users),
             },
         )
         if not isPrivate:
@@ -1240,6 +1289,7 @@ def build_browser_router(
         eff_youtube = bool(isYouTube and not isPrivate)
         target_mode = "private" if isPrivate else ("youtube" if eff_youtube else "shared")
         target_user = user["username"] if isPrivate else ""
+        control_plane._last_viewer_presence.pop((code, target_mode, target_user), None)
         for pool in (control_plane.clients, control_plane.video_clients, control_plane.audio_clients):
             room_set = pool.get(code)
             if not room_set:
@@ -1452,17 +1502,23 @@ def build_browser_router(
         headers = worker_headers()
 
         client = httpx.AsyncClient(timeout=60.0)
-        req = client.build_request(
-            "GET",
-            worker_url,
-            headers=headers,
-            params={"roomCode": code, "username": user["username"]},
-        )
-        resp = await client.send(req, stream=True)
-        if resp.status_code != 200:
-            detail = (await resp.aread()).decode("utf-8", errors="ignore")
-            await resp.aclose()
+        try:
+            req = client.build_request(
+                "GET",
+                worker_url,
+                headers=headers,
+                params={"roomCode": code, "username": user["username"]},
+            )
+            resp = await client.send(req, stream=True)
+        except Exception as exc:
             await client.aclose()
+            raise HTTPException(status_code=502, detail=f"Failed to fetch download from worker: {exc}")
+        if resp.status_code != 200:
+            try:
+                detail = (await resp.aread()).decode("utf-8", errors="ignore")
+            finally:
+                await resp.aclose()
+                await client.aclose()
             raise HTTPException(status_code=resp.status_code, detail=detail or "Download unavailable or expired.")
 
         out_headers = {}
@@ -1507,6 +1563,11 @@ def build_browser_router(
             client_id = _parse_client_id(auth_msg.get("clientId"))
             supports_binary_video = bool(auth_msg.get("binaryVideo")) or (client_id is not None)
             perms = control_plane.get_or_init_permissions(code, host_username)
+            if username != host_username and has_room_full_access_fn is not None:
+                if await has_room_full_access_fn(code, username):
+                    perms.full_access_users.add(username)
+                else:
+                    perms.full_access_users.discard(username)
 
             room_ctrl_set = control_plane.clients.setdefault(code, set())
             client_entry = BrowserWSClient(
@@ -1543,11 +1604,17 @@ def build_browser_router(
                         "isPrivate": mode == "private",
                         "isYouTube": mode == "youtube",
                         "username": username if mode == "private" else "",
+                        "downloadAllowedUsers": sorted(perms.download_allowed_users),
                     },
                 )
                 if mode in ("shared", "youtube"):
                     state["permissions"] = perms.to_dict()
                 client_entry.enqueue_control(json.dumps({"type": "STATE", **state}))
+                await control_plane.sync_viewer_presence(
+                    room_code=code,
+                    mode=mode,
+                    owner_username=username if mode == "private" else "",
+                )
             except HTTPException as exc:
                 client_entry.enqueue_control(json.dumps({
                     "type": "WORKER_STATUS",
@@ -1612,6 +1679,7 @@ def build_browser_router(
                 msg_type = msg.get("type")
 
                 if msg_type == "SET_MODE":
+                    old_mode = client_entry.mode
                     new_mode = _normalize_mode(msg.get("mode"))
                     client_entry.mode = new_mode
                     client_entry.latest_frame = None
@@ -1625,11 +1693,23 @@ def build_browser_router(
                                 "isPrivate": new_mode == "private",
                                 "isYouTube": new_mode == "youtube",
                                 "username": username if new_mode == "private" else "",
+                                "downloadAllowedUsers": sorted(perms.download_allowed_users),
                             },
                         )
                         if new_mode in ("shared", "youtube"):
                             state["permissions"] = perms.to_dict()
                         client_entry.enqueue_control(json.dumps({"type": "STATE", **state}))
+                        if old_mode != new_mode:
+                            await control_plane.sync_viewer_presence(
+                                room_code=code,
+                                mode=old_mode,
+                                owner_username=username if old_mode == "private" else "",
+                            )
+                        await control_plane.sync_viewer_presence(
+                            room_code=code,
+                            mode=new_mode,
+                            owner_username=username if new_mode == "private" else "",
+                        )
                     except HTTPException as exc:
                         client_entry.enqueue_control(json.dumps({"type": "ERROR", "message": exc.detail}))
                     continue
@@ -1658,6 +1738,11 @@ def build_browser_router(
                         room_code=code,
                         is_private=is_private,
                         is_youtube=is_youtube,
+                        owner_username=username if is_private else "",
+                    )
+                    await control_plane.sync_viewer_presence(
+                        room_code=code,
+                        mode=client_entry.mode,
                         owner_username=username if is_private else "",
                     )
                     continue
@@ -1773,6 +1858,11 @@ def build_browser_router(
                     owner_username=client_entry.username if client_entry.mode == "private" else "",
                     force=True,
                 )
+                await control_plane.sync_viewer_presence(
+                    room_code=code,
+                    mode=client_entry.mode,
+                    owner_username=client_entry.username if client_entry.mode == "private" else "",
+                )
                 if not still_connected:
                     await control_plane.handle_user_disconnected(code, client_entry.username)
 
@@ -1821,6 +1911,7 @@ def build_browser_router(
                 raw = await websocket.receive_text()
                 msg = json.loads(raw)
                 if msg.get("type") == "SET_MODE":
+                    await ensure_room_membership_fn(code, username)
                     new_mode = _normalize_mode(msg.get("mode"))
                     video_entry.mode = new_mode
                     video_entry.latest_frame = None
@@ -1872,24 +1963,32 @@ def build_browser_router(
             await ensure_room_membership_fn(code, username)
 
             mode = _normalize_mode(auth_msg.get("mode"))
+            client_id = _parse_client_id(auth_msg.get("clientId"))
+            room_aud_set = control_plane.audio_clients.setdefault(code, set())
             audio_entry = BrowserAudioClient(
                 websocket=websocket,
                 room_code=code,
                 username=username,
                 mode=mode,
+                client_id=client_id,
             )
-            control_plane.audio_clients.setdefault(code, set()).add(audio_entry)
-            await websocket.send_text(json.dumps({
+            room_aud_set.add(audio_entry)
+            await _evict_same_client_sockets(room_aud_set, audio_entry)
+            audio_auth_payload: dict[str, Any] = {
                 "type": "AUDIO_AUTH_OK",
                 "username": username,
                 "mode": mode,
-            }))
+            }
+            if client_id is not None:
+                audio_auth_payload["clientId"] = client_id
+            await websocket.send_text(json.dumps(audio_auth_payload))
             audio_entry.start_sender()
 
             while True:
                 raw = await websocket.receive_text()
                 msg = json.loads(raw)
                 if msg.get("type") == "SET_MODE":
+                    await ensure_room_membership_fn(code, username)
                     new_mode = _normalize_mode(msg.get("mode"))
                     audio_entry.mode = new_mode
                     audio_entry.clear_queue()
