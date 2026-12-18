@@ -366,3 +366,68 @@ def test_hourly_email_rate_limit_enforced(email_auth_env):
         rec["createdAt"] = rec["createdAt"] - timedelta(seconds=65)
     capped = client.post("/api/auth/resend-verification", json={"email": "limiter@example.com"})
     assert capped.status_code == 429
+
+
+def test_email_service_supports_https_providers_and_bounded_smtp_timeouts(monkeypatch, caplog):
+    import asyncio
+    import app.services.email_service as email_svc
+
+    captured: list[dict] = []
+
+    class FakeResponse:
+        def __init__(self, status_code: int = 200):
+            self.status_code = status_code
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            self.timeout = kwargs.get("timeout")
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            captured.append({"url": url, "headers": headers or {}, "json": json or {}, "timeout": self.timeout})
+            return FakeResponse(200)
+
+    monkeypatch.setattr(email_svc.httpx, "AsyncClient", FakeAsyncClient)
+
+    # 1. Resend HTTPS transport (bypasses blocked outbound SMTP ports)
+    monkeypatch.setenv("RESEND_API_KEY", "re_test_key_123")
+    monkeypatch.delenv("BREVO_API_KEY", raising=False)
+    monkeypatch.delenv("EMAIL_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "noreply@movbee.app")
+    asyncio.run(email_svc.send_verification_pin_email(to_email="u@example.com", username="hari", pin="482910"))
+    assert len(captured) == 1
+    assert captured[0]["url"] == "https://api.resend.com/emails"
+    assert captured[0]["json"]["to"] == ["u@example.com"]
+    assert "482910" in captured[0]["json"]["text"]
+
+    # 2. HTTPS webhook relay transport with Bearer secret
+    monkeypatch.delenv("RESEND_API_KEY", raising=False)
+    monkeypatch.setenv("EMAIL_WEBHOOK_URL", "https://script.google.com/macros/s/test-webhook/exec")
+    monkeypatch.setenv("EMAIL_WEBHOOK_SECRET", "webhook-secret-xyz")
+    asyncio.run(email_svc.send_verification_pin_email(to_email="w@example.com", username="hari", pin="654321"))
+    assert len(captured) == 2
+    assert captured[1]["headers"]["Authorization"] == "Bearer webhook-secret-xyz"
+    assert captured[1]["json"]["toEmail"] == "w@example.com"
+
+    # 3. SMTP TimeoutError converts cleanly into EmailDeliveryError without leaking PINs/passwords
+    monkeypatch.delenv("EMAIL_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("SMTP_HOST", "smtp.gmail.com")
+    monkeypatch.setenv("SMTP_PORT", "587")
+    monkeypatch.setenv("SMTP_USERNAME", "sender@gmail.com")
+    monkeypatch.setenv("SMTP_PASSWORD", "app-secret-password")
+
+    def fake_timeout_smtp(**kwargs):
+        raise TimeoutError("SMTP SYN blocked")
+
+    monkeypatch.setattr(email_svc, "_send_smtp_sync", fake_timeout_smtp)
+    with pytest.raises(EmailDeliveryError):
+        asyncio.run(email_svc.send_verification_pin_email(to_email="t@example.com", username="hari", pin="777888"))
+
+    assert "app-secret-password" not in caplog.text
+    assert "777888" not in caplog.text
+

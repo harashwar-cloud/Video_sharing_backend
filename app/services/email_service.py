@@ -1,4 +1,4 @@
-"""Asynchronous SMTP STARTTLS email delivery service for verification PINs."""
+"""Asynchronous HTTPS & SMTP email delivery service for Movbee verification PINs."""
 
 from __future__ import annotations
 
@@ -10,15 +10,17 @@ import smtplib
 import ssl
 from email.message import EmailMessage
 
+import httpx
+
 logger = logging.getLogger("Movbee.Email")
 
 
 class EmailConfigurationError(RuntimeError):
-    """Raised when required SMTP configuration is missing or invalid."""
+    """Raised when required email delivery configuration is missing or invalid."""
 
 
 class EmailDeliveryError(RuntimeError):
-    """Raised when SMTP transmission fails."""
+    """Raised when verification email transmission fails."""
 
 
 def _is_truthy(val: str | None, *, default: bool = True) -> bool:
@@ -27,20 +29,21 @@ def _is_truthy(val: str | None, *, default: bool = True) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _build_verification_message(
+def _parse_timeout_seconds(raw: str | None, *, default: float = 8.0) -> float:
+    try:
+        parsed = float((raw or "").strip() or default)
+    except ValueError:
+        return default
+    return max(3.0, min(parsed, 20.0))
+
+
+def _render_verification_content(
     *,
-    from_email: str,
-    from_name: str,
-    to_email: str,
     username: str,
     pin: str,
     expires_minutes: int,
-) -> EmailMessage:
-    msg = EmailMessage()
-    msg["Subject"] = "Verify your Movbee email address"
-    msg["From"] = f"{from_name} <{from_email}>" if from_name else from_email
-    msg["To"] = to_email
-
+) -> tuple[str, str, str]:
+    subject = "Verify your Movbee email address"
     plain_body = (
         f"Hello {username},\n\n"
         f"Your Movbee email verification PIN is: {pin}\n\n"
@@ -54,7 +57,7 @@ def _build_verification_message(
     html_body = (
         "<html><body style=\"font-family: Arial, sans-serif; color: #0f172a; line-height: 1.5;\">"
         "<div style=\"max-width: 480px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px;\">"
-        "<h2 style=\"margin-top: 0; color: #1d4ed8;\">Verify your Movbee email</h2>"
+        "<h2 style=\"margin-top: 0; color: #be123c;\">Verify your Movbee email</h2>"
         f"<p>Hello <strong>{safe_user}</strong>,</p>"
         "<p>Enter the following six-digit verification PIN to activate your Movbee account:</p>"
         f"<div style=\"font-size: 32px; font-weight: 700; letter-spacing: 6px; padding: 14px 18px; "
@@ -66,7 +69,27 @@ def _build_verification_message(
         "<p style=\"font-size: 13px; color: #334155; margin-bottom: 0;\">— <strong>Movbee Team</strong></p>"
         "</div></body></html>"
     )
+    return subject, plain_body, html_body
 
+
+def _build_verification_message(
+    *,
+    from_email: str,
+    from_name: str,
+    to_email: str,
+    username: str,
+    pin: str,
+    expires_minutes: int,
+) -> EmailMessage:
+    subject, plain_body, html_body = _render_verification_content(
+        username=username,
+        pin=pin,
+        expires_minutes=expires_minutes,
+    )
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = f"{from_name} <{from_email}>" if from_name else from_email
+    msg["To"] = to_email
     msg.set_content(plain_body)
     msg.add_alternative(html_body, subtype="html")
     return msg
@@ -79,10 +102,19 @@ def _send_smtp_sync(
     username: str,
     password: str,
     use_tls: bool,
+    use_ssl: bool = False,
     message: EmailMessage,
-    timeout: float = 15.0,
+    timeout: float = 8.0,
 ) -> None:
     tls_context = ssl.create_default_context()
+    if use_ssl or port == 465:
+        with smtplib.SMTP_SSL(host, port, timeout=timeout, context=tls_context) as server:
+            server.ehlo()
+            if username:
+                server.login(username, password)
+            server.send_message(message)
+        return
+
     with smtplib.SMTP(host, port, timeout=timeout) as server:
         server.ehlo()
         if use_tls:
@@ -93,6 +125,117 @@ def _send_smtp_sync(
         server.send_message(message)
 
 
+async def _send_via_https_provider(
+    *,
+    to_email: str,
+    username: str,
+    from_email: str,
+    from_name: str,
+    subject: str,
+    plain_body: str,
+    html_body: str,
+) -> bool:
+    """Attempt delivery via configured HTTPS API (port 443) so free hosts blocking SMTP work cleanly.
+
+    Returns True if an HTTPS provider is configured and accepted the message, False if none configured.
+    """
+    resend_key = (os.getenv("RESEND_API_KEY") or "").strip()
+    brevo_key = (os.getenv("BREVO_API_KEY") or "").strip()
+    webhook_url = (os.getenv("EMAIL_WEBHOOK_URL") or "").strip()
+    webhook_secret = (os.getenv("EMAIL_WEBHOOK_SECRET") or "").strip()
+
+    sender_address = from_email or "onboarding@resend.dev"
+    sender_formatted = f"{from_name} <{sender_address}>" if from_name else sender_address
+
+    if resend_key:
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.post(
+                    "https://api.resend.com/emails",
+                    headers={
+                        "Authorization": f"Bearer {resend_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "from": sender_formatted,
+                        "to": [to_email],
+                        "subject": subject,
+                        "text": plain_body,
+                        "html": html_body,
+                    },
+                )
+            if resp.status_code in {200, 201, 202}:
+                return True
+            logger.warning("Resend email API returned HTTP %s.", resp.status_code)
+            raise EmailDeliveryError("Unable to deliver verification email right now. Please try again.")
+        except EmailDeliveryError:
+            raise
+        except Exception as exc:
+            logger.warning("Resend HTTPS email request failed (%s).", type(exc).__name__)
+            raise EmailDeliveryError("Unable to deliver verification email right now. Please try again.") from exc
+
+    if brevo_key:
+        if not from_email:
+            raise EmailConfigurationError("Email delivery service is missing SMTP_FROM_EMAIL for Brevo.")
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.post(
+                    "https://api.brevo.com/v3/smtp/email",
+                    headers={
+                        "api-key": brevo_key,
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "sender": {"name": from_name or "Movbee Team", "email": from_email},
+                        "to": [{"email": to_email, "name": username}],
+                        "subject": subject,
+                        "textContent": plain_body,
+                        "htmlContent": html_body,
+                    },
+                )
+            if resp.status_code in {200, 201, 202}:
+                return True
+            logger.warning("Brevo email API returned HTTP %s.", resp.status_code)
+            raise EmailDeliveryError("Unable to deliver verification email right now. Please try again.")
+        except EmailDeliveryError:
+            raise
+        except Exception as exc:
+            logger.warning("Brevo HTTPS email request failed (%s).", type(exc).__name__)
+            raise EmailDeliveryError("Unable to deliver verification email right now. Please try again.") from exc
+
+    if webhook_url:
+        headers = {"Content-Type": "application/json"}
+        if webhook_secret:
+            headers["Authorization"] = f"Bearer {webhook_secret}"
+        try:
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+                resp = await client.post(
+                    webhook_url,
+                    headers=headers,
+                    json={
+                        "toEmail": to_email,
+                        "username": username,
+                        "fromEmail": from_email,
+                        "fromName": from_name or "Movbee Team",
+                        "subject": subject,
+                        "text": plain_body,
+                        "html": html_body,
+                        "secret": webhook_secret or None,
+                    },
+                )
+            if 200 <= resp.status_code < 300:
+                return True
+            logger.warning("Email webhook returned HTTP %s.", resp.status_code)
+            raise EmailDeliveryError("Unable to deliver verification email right now. Please try again.")
+        except EmailDeliveryError:
+            raise
+        except Exception as exc:
+            logger.warning("Email webhook delivery failed (%s).", type(exc).__name__)
+            raise EmailDeliveryError("Unable to deliver verification email right now. Please try again.") from exc
+
+    return False
+
+
 async def send_verification_pin_email(
     *,
     to_email: str,
@@ -100,17 +243,38 @@ async def send_verification_pin_email(
     pin: str,
     expires_minutes: int = 10,
 ) -> None:
-    """Deliver a 6-digit verification PIN via configured SMTP STARTTLS without blocking."""
+    """Deliver a 6-digit verification PIN via HTTPS provider (if configured) or SMTP without blocking."""
+    from_email = (os.getenv("SMTP_FROM_EMAIL") or os.getenv("SMTP_USERNAME") or "").strip()
+    from_name = (os.getenv("SMTP_FROM_NAME") or "Movbee Team").strip()
+    subject, plain_body, html_body = _render_verification_content(
+        username=username,
+        pin=pin,
+        expires_minutes=expires_minutes,
+    )
+
+    if await _send_via_https_provider(
+        to_email=to_email,
+        username=username,
+        from_email=from_email,
+        from_name=from_name,
+        subject=subject,
+        plain_body=plain_body,
+        html_body=html_body,
+    ):
+        return
+
     host = (os.getenv("SMTP_HOST") or "").strip()
     port_raw = (os.getenv("SMTP_PORT") or "587").strip()
     smtp_user = (os.getenv("SMTP_USERNAME") or "").strip()
     smtp_password = os.getenv("SMTP_PASSWORD") or ""
-    from_email = (os.getenv("SMTP_FROM_EMAIL") or smtp_user).strip()
-    from_name = (os.getenv("SMTP_FROM_NAME") or "Movbee Team").strip()
     use_tls = _is_truthy(os.getenv("SMTP_USE_TLS"), default=True)
+    use_ssl = _is_truthy(os.getenv("SMTP_USE_SSL"), default=False)
+    smtp_timeout = _parse_timeout_seconds(os.getenv("SMTP_TIMEOUT_SECONDS"), default=8.0)
 
     if not host or not from_email:
-        raise EmailConfigurationError("Email delivery service is not configured (missing SMTP_HOST or SMTP_FROM_EMAIL).")
+        raise EmailConfigurationError(
+            "Email delivery is not configured on the server. Try Continue with Google or configure an email provider."
+        )
     if smtp_user and not smtp_password:
         raise EmailConfigurationError("Email delivery service is missing SMTP_PASSWORD.")
 
@@ -129,15 +293,30 @@ async def send_verification_pin_email(
     )
 
     try:
-        await asyncio.to_thread(
-            _send_smtp_sync,
-            host=host,
-            port=port,
-            username=smtp_user,
-            password=smtp_password,
-            use_tls=use_tls,
-            message=msg,
+        await asyncio.wait_for(
+            asyncio.to_thread(
+                _send_smtp_sync,
+                host=host,
+                port=port,
+                username=smtp_user,
+                password=smtp_password,
+                use_tls=use_tls,
+                use_ssl=use_ssl,
+                message=msg,
+                timeout=smtp_timeout,
+            ),
+            timeout=smtp_timeout + 2.0,
         )
+    except (TimeoutError, asyncio.TimeoutError, OSError) as exc:
+        logger.warning(
+            "Failed to send verification email via SMTP %s:%d (%s). On hosts that block outbound SMTP ports (e.g. Render Free Tier), configure RESEND_API_KEY, BREVO_API_KEY, or EMAIL_WEBHOOK_URL.",
+            host,
+            port,
+            type(exc).__name__,
+        )
+        raise EmailDeliveryError(
+            "Verification email service timed out. Try Continue with Google or configure an HTTPS email API."
+        ) from exc
     except Exception as exc:
         # Never log PINs, credentials, or passwords on failure.
         logger.warning("Failed to send verification email via SMTP (%s).", type(exc).__name__)

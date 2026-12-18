@@ -1395,11 +1395,11 @@ async def register(req: RegisterRequest, request: Request):
             pin=pin,
             expires_minutes=EmailVerificationRepository.PIN_TTL_SECONDS // 60,
         )
-    except (EmailConfigurationError, EmailDeliveryError):
+    except (EmailConfigurationError, EmailDeliveryError) as exc:
         await ver_repo.mark_delivery_failed(ver_doc["_id"])
         return JSONResponse(
             status_code=503,
-            content={"message": "Failed to send verification code right now. Please try again."},
+            content={"message": str(exc) or "Failed to send verification code right now. Please try again."},
         )
 
     await ver_repo.mark_delivered(ver_doc["_id"])
@@ -1582,11 +1582,11 @@ async def resend_verification_pin(req: ResendVerificationRequest, request: Reque
             pin=pin,
             expires_minutes=EmailVerificationRepository.PIN_TTL_SECONDS // 60,
         )
-    except (EmailConfigurationError, EmailDeliveryError):
+    except (EmailConfigurationError, EmailDeliveryError) as exc:
         await ver_repo.mark_delivery_failed(ver_doc["_id"])
         return JSONResponse(
             status_code=503,
-            content={"message": "Failed to send verification email right now. Please try again."},
+            content={"message": str(exc) or "Failed to send verification email right now. Please try again."},
         )
 
     await ver_repo.mark_delivered(ver_doc["_id"])
