@@ -208,7 +208,7 @@ async def _send_via_https_provider(
         if webhook_secret:
             headers["Authorization"] = f"Bearer {webhook_secret}"
         try:
-            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
                 resp = await client.post(
                     webhook_url,
                     headers=headers,
@@ -223,11 +223,24 @@ async def _send_via_https_provider(
                         "secret": webhook_secret or None,
                     },
                 )
+            final_url = str(getattr(resp, "url", "") or "").lower()
+            if "accounts.google.com" in final_url:
+                logger.warning("Email webhook redirected to Google sign-in; deploy Web App with access='Anyone'.")
+                raise EmailConfigurationError(
+                    "Email webhook requires public 'Anyone' access in Web App settings."
+                )
             if 200 <= resp.status_code < 300:
+                try:
+                    body_json = resp.json()
+                except Exception:
+                    body_json = None
+                if isinstance(body_json, dict) and (body_json.get("ok") is False or body_json.get("error")):
+                    logger.warning("Email webhook rejected request cleanly.")
+                    raise EmailDeliveryError("Unable to deliver verification email right now. Please try again.")
                 return True
             logger.warning("Email webhook returned HTTP %s.", resp.status_code)
             raise EmailDeliveryError("Unable to deliver verification email right now. Please try again.")
-        except EmailDeliveryError:
+        except (EmailConfigurationError, EmailDeliveryError):
             raise
         except Exception as exc:
             logger.warning("Email webhook delivery failed (%s).", type(exc).__name__)

@@ -375,8 +375,15 @@ def test_email_service_supports_https_providers_and_bounded_smtp_timeouts(monkey
     captured: list[dict] = []
 
     class FakeResponse:
-        def __init__(self, status_code: int = 200):
+        def __init__(self, status_code: int = 200, url: str = "https://example.invalid/ok", payload=None):
             self.status_code = status_code
+            self.url = url
+            self._payload = payload if payload is not None else {"ok": True}
+
+        def json(self):
+            return self._payload
+
+    next_response = FakeResponse(200)
 
     class FakeAsyncClient:
         def __init__(self, *args, **kwargs):
@@ -390,7 +397,7 @@ def test_email_service_supports_https_providers_and_bounded_smtp_timeouts(monkey
 
         async def post(self, url, headers=None, json=None):
             captured.append({"url": url, "headers": headers or {}, "json": json or {}, "timeout": self.timeout})
-            return FakeResponse(200)
+            return next_response
 
     monkeypatch.setattr(email_svc.httpx, "AsyncClient", FakeAsyncClient)
 
@@ -413,6 +420,16 @@ def test_email_service_supports_https_providers_and_bounded_smtp_timeouts(monkey
     assert len(captured) == 2
     assert captured[1]["headers"]["Authorization"] == "Bearer webhook-secret-xyz"
     assert captured[1]["json"]["toEmail"] == "w@example.com"
+
+    # 2b. Webhook JSON {"ok": false} or Apps Script login redirect rejects cleanly
+    next_response = FakeResponse(200, payload={"ok": False, "error": "Unauthorized"})
+    with pytest.raises(EmailDeliveryError):
+        asyncio.run(email_svc.send_verification_pin_email(to_email="w@example.com", username="hari", pin="654321"))
+
+    next_response = FakeResponse(200, url="https://accounts.google.com/v3/signin/rejected")
+    with pytest.raises(email_svc.EmailConfigurationError):
+        asyncio.run(email_svc.send_verification_pin_email(to_email="w@example.com", username="hari", pin="654321"))
+    next_response = FakeResponse(200)
 
     # 3. SMTP TimeoutError converts cleanly into EmailDeliveryError without leaking PINs/passwords
     monkeypatch.delenv("EMAIL_WEBHOOK_URL", raising=False)
