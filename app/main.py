@@ -607,6 +607,14 @@ def _parse_finite_float(
     return val
 
 
+def _parse_optional_duration(raw_value: Any, default: float = 0.0) -> float:
+    """Parse client-reported media duration without allowing bad telemetry to break sync."""
+    try:
+        return _parse_finite_float(raw_value, default=default, min_val=0.0, strict=False)
+    except (TypeError, ValueError):
+        return max(0.0, float(default or 0.0))
+
+
 def _parse_finite_int(raw_value: Any) -> Optional[int]:
     """Parse an optional integer timestamp safely without raising on malformed client inputs."""
     if raw_value is None or raw_value == "" or isinstance(raw_value, bool):
@@ -937,6 +945,7 @@ def _compute_live_playback_snapshot(room_doc: dict, now_ms: Optional[int] = None
     ts_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     code = str(room_doc.get("code") or "")
     playback = room_doc.get("playbackState") or {}
+    current_video = room_doc.get("currentVideo") or {}
     runtime = room_playback_runtime.get(code, {})
 
     db_updated_ms: Optional[int] = None
@@ -978,6 +987,14 @@ def _compute_live_playback_snapshot(room_doc: dict, now_ms: Optional[int] = None
         "fileId": runtime.get("fileId"),
         "controllerUsername": runtime.get("controllerUsername"),
         "lastUpdatedById": str(playback.get("lastUpdatedById") or room_doc.get("creatorId") or ""),
+        # Duration is room media metadata, not client telemetry.  Prefer the
+        # selected video's probed duration so late joiners share one timeline.
+        "duration": float(
+            runtime.get("duration")
+            or current_video.get("duration")
+            or current_video.get("durationSeconds")
+            or 0.0
+        ),
     }
 
 
@@ -5553,6 +5570,21 @@ async def websocket_endpoint(websocket: WebSocket):
                         # 1. Non-destructive room member sync request / local telemetry events
                         if action_type == "SYNC_REQUEST":
                             live = _compute_live_playback_snapshot(room_doc, now_ms=now_ms)
+                            # A late join can request state before the first
+                            # controller heartbeat. Resolve duration from the
+                            # selected room video so the initial sync is complete.
+                            if not live.get("duration") and mongo_db is not None:
+                                current_video_doc = None
+                                if room_doc.get("currentVideoId") is not None:
+                                    current_video_doc = await VideoRepository(mongo_db).get_by_id(
+                                        room_doc["currentVideoId"]
+                                    )
+                                elif room_doc.get("currentVideoLegacyId") is not None:
+                                    current_video_doc = await VideoRepository(mongo_db).get_by_legacy_id(
+                                        int(room_doc["currentVideoLegacyId"])
+                                    )
+                                if current_video_doc:
+                                    live["duration"] = float(current_video_doc.get("duration") or 0.0)
                             sync_state_payload = {
                                 "action": "SYNC_STATE",
                                 "room_id": room_code,
@@ -5564,6 +5596,7 @@ async def websocket_endpoint(websocket: WebSocket):
                                 "playing": live["playing"],
                                 "current_time": live["currentTime"],
                                 "currentTime": live["currentTime"],
+                                "duration": live.get("duration", 0),
                                 "playback_rate": live["playbackRate"],
                                 "playbackRate": live["playbackRate"],
                                 "updated_at": now_ms,
@@ -5622,7 +5655,26 @@ async def websocket_endpoint(websocket: WebSocket):
                                     "updatedAtMs": now_ms,
                                     "syncSeq": seq,
                                     "controllerUsername": conn.username,
+                                    "duration": _parse_optional_duration(
+                                        msg_data.get("duration"),
+                                        default=float(runtime.get("duration", 0.0) or 0.0),
+                                    ),
                                 }
+                                await room_manager.broadcast(
+                                    f"/topic/room/{room_code}/sync",
+                                    json.dumps({
+                                        "action": "TIME_HEARTBEAT",
+                                        "sender": conn.username,
+                                        "controllerUsername": conn.username,
+                                        "isController": True,
+                                        "playing": hb_playing,
+                                        "currentTime": hb_time,
+                                        "duration": room_playback_runtime[room_code]["duration"],
+                                        "playbackRate": hb_rate,
+                                        "serverTimestamp": now_ms,
+                                        "syncSeq": seq,
+                                    }),
+                                )
                             continue
 
                         if action_type == "QUALITY_CHANGED":
@@ -5746,6 +5798,10 @@ async def websocket_endpoint(websocket: WebSocket):
                             "updatedAtMs": now_ms,
                             "syncSeq": seq,
                             "controllerUsername": conn.username,
+                            "duration": _parse_optional_duration(
+                                msg_data.get("duration"),
+                                default=float(runtime.get("duration", 0.0) or 0.0),
+                            ),
                         }
 
                         # Always include the authoritative playing state & server timestamp in broadcast
@@ -5755,6 +5811,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         msg_data["isController"] = True
                         msg_data["playing"] = is_playing
                         msg_data["currentTime"] = current_time
+                        msg_data["duration"] = room_playback_runtime[room_code]["duration"]
                         msg_data["playbackRate"] = playback_rate
                         msg_data["serverTimestamp"] = now_ms
                         msg_data["syncSeq"] = seq
