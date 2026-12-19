@@ -225,10 +225,22 @@ async def general_exception_handler(request: Request, exc: Exception):
     )
 
 # Upload directory (used for local dev/tests and when GCS_BUCKET is unset)
+
+# Upload directory (local development and Vercel)
+if os.getenv("VERCEL") == "1":
+    default_upload_dir = "/tmp/movbee_uploads"
+else:
+    default_upload_dir = os.path.join(
+        os.path.dirname(__file__),
+        "uploads"
+    )
+
 UPLOAD_DIR = os.path.abspath(
-    os.getenv("UPLOAD_DIR") or os.path.join(os.path.dirname(__file__), "uploads")
+    os.getenv("UPLOAD_DIR") or default_upload_dir
 )
+
 os.makedirs(UPLOAD_DIR, exist_ok=True)
+
 
 # Disposable Drive cache directory — defaults to /tmp on Cloud Run
 _default_cache_dir = (
