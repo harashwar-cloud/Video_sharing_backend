@@ -3,6 +3,7 @@ import inspect
 import logging
 import os
 import re
+import tempfile
 import time
 from datetime import timezone
 from pathlib import Path
@@ -29,7 +30,22 @@ load_dotenv()
 
 logger = logging.getLogger("movbee.db")
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./syncstream.db")
+def is_vercel_runtime() -> bool:
+    return os.getenv("VERCEL", "").strip() == "1"
+
+
+def _default_sqlite_database_url() -> str:
+    if is_vercel_runtime():
+        tmp_root = "/tmp" if os.name != "nt" else tempfile.gettempdir().replace(os.sep, "/")
+        return f"sqlite:///{tmp_root.rstrip('/')}/movbee_syncstream.db"
+    return "sqlite:///./syncstream.db"
+
+
+_raw_database_url = os.getenv("DATABASE_URL", "").strip()
+if not _raw_database_url or (is_vercel_runtime() and _raw_database_url.startswith("sqlite:///./")):
+    DATABASE_URL = _default_sqlite_database_url()
+else:
+    DATABASE_URL = _raw_database_url
 
 # Render sometimes passes DATABASE_URL starting with postgres://, but SQLAlchemy requires postgresql://
 if DATABASE_URL.startswith("postgres://"):
@@ -91,13 +107,22 @@ def _env_int(name: str, default: int, *, min_value: int = 0) -> int:
 
 
 def _mongo_client_kwargs(uri: str) -> dict[str, Any]:
+    vercel = is_vercel_runtime()
     kwargs: dict[str, Any] = {
-        "serverSelectionTimeoutMS": _env_int("MONGODB_SERVER_SELECTION_TIMEOUT_MS", 10000, min_value=1000),
-        "connectTimeoutMS": _env_int("MONGODB_CONNECT_TIMEOUT_MS", 10000, min_value=1000),
-        "socketTimeoutMS": _env_int("MONGODB_SOCKET_TIMEOUT_MS", 20000, min_value=1000),
-        "maxPoolSize": _env_int("MONGODB_MAX_POOL_SIZE", 50, min_value=1),
+        "serverSelectionTimeoutMS": _env_int(
+            "MONGODB_SERVER_SELECTION_TIMEOUT_MS", 5000 if vercel else 10000, min_value=1000
+        ),
+        "connectTimeoutMS": _env_int(
+            "MONGODB_CONNECT_TIMEOUT_MS", 5000 if vercel else 10000, min_value=1000
+        ),
+        "socketTimeoutMS": _env_int(
+            "MONGODB_SOCKET_TIMEOUT_MS", 15000 if vercel else 20000, min_value=1000
+        ),
+        "maxPoolSize": _env_int("MONGODB_MAX_POOL_SIZE", 10 if vercel else 50, min_value=1),
         "minPoolSize": _env_int("MONGODB_MIN_POOL_SIZE", 0, min_value=0),
-        "maxIdleTimeMS": _env_int("MONGODB_MAX_IDLE_TIME_MS", 60000, min_value=0),
+        "maxIdleTimeMS": _env_int(
+            "MONGODB_MAX_IDLE_TIME_MS", 30000 if vercel else 60000, min_value=0
+        ),
         "retryWrites": True,
         "retryReads": True,
         "appname": "MovbeeBackend",
@@ -193,7 +218,8 @@ async def _connect_to_mongo_impl(*, max_attempts: int = 2) -> bool:
 
 async def connect_to_mongo() -> bool:
     """Zero-arg MongoDB connect helper compatible with FastAPI lifespan and test monkeypatching."""
-    return await _connect_to_mongo_impl(max_attempts=2)
+    attempts = 1 if is_vercel_runtime() else 2
+    return await _connect_to_mongo_impl(max_attempts=attempts)
 
 
 _ORIG_CONNECT_FN = connect_to_mongo

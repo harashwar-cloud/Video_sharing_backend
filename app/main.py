@@ -138,17 +138,29 @@ from .services.storage_service import (
 browser_control_plane = BrowserControlPlane()
 
 
+def _is_vercel_runtime() -> bool:
+    return os.getenv("VERCEL", "").strip() == "1"
+
+
+def _platform_tmp_subdir(name: str) -> str:
+    base_tmp = "/tmp" if os.name != "nt" else tempfile.gettempdir()
+    return os.path.join(base_tmp, name)
+
+
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI):
     _require_production_jwt_secret()
-    if get_bridge_mode() == "eager":
+    if get_bridge_mode() == "eager" and not _is_vercel_runtime():
         await browser_control_plane.start_worker_bridge()
     else:
         await browser_control_plane.prepare_on_demand_bridge()
     mongo_ok = await connect_to_mongo()
     mongo_db = get_mongo_database() if mongo_ok else None
     fastapi_app.state.mongo_db = mongo_db
-    if mongo_db is not None:
+    run_startup_indexes = (not _is_vercel_runtime()) or (
+        os.getenv("RUN_STARTUP_INDEX_CHECK", "").strip().lower() == "true"
+    )
+    if mongo_db is not None and run_startup_indexes:
         try:
             idx_summary = await ensure_runtime_indexes(mongo_db, raise_on_conflict=False)
             if idx_summary:
@@ -162,6 +174,7 @@ async def lifespan(fastapi_app: FastAPI):
                 )
         except Exception as exc:
             logger.warning("MongoDB runtime index verification encountered a warning: %s", exc)
+    if mongo_db is not None and not _is_vercel_runtime():
         try:
             existing_user = await mongo_db["users"].find_one({}, {"_id": 1})
             if existing_user is None:
@@ -224,32 +237,25 @@ async def general_exception_handler(request: Request, exc: Exception):
         content={"message": "An unexpected error occurred. Please try again."},
     )
 
-# Upload directory (used for local dev/tests and when GCS_BUCKET is unset)
-
-# Upload directory (local development and Vercel)
-if os.getenv("VERCEL") == "1":
-    default_upload_dir = "/tmp/movbee_uploads"
-else:
-    default_upload_dir = os.path.join(
-        os.path.dirname(__file__),
-        "uploads"
-    )
-
-UPLOAD_DIR = os.path.abspath(
-    os.getenv("UPLOAD_DIR") or default_upload_dir
+# Upload directory (uses /tmp/movbee_uploads on Vercel; local app/uploads otherwise)
+_default_upload_dir = (
+    _platform_tmp_subdir("movbee_uploads")
+    if _is_vercel_runtime()
+    else os.path.join(os.path.dirname(__file__), "uploads")
 )
+UPLOAD_DIR = os.path.abspath(
+    os.getenv("UPLOAD_DIR") or _default_upload_dir
+)
+os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-os.mkdir(UPLOAD_DIR, exist_ok=True)
-
-
-# Disposable Drive cache directory — defaults to /tmp on Cloud Run
+# Disposable Drive cache directory (uses /tmp/movbee_cache on Vercel or Cloud Run)
 _default_cache_dir = (
-    os.path.join(tempfile.gettempdir(), "movbee_cache")
-    if os.getenv("K_SERVICE", "").strip()
+    _platform_tmp_subdir("movbee_cache")
+    if (_is_vercel_runtime() or os.getenv("K_SERVICE", "").strip())
     else os.path.join(os.path.dirname(__file__), "cache")
 )
 CACHE_DIR = os.path.abspath(os.getenv("CACHE_DIR") or _default_cache_dir)
-os.mkdir(CACHE_DIR, exist_ok=True)
+os.makedirs(CACHE_DIR, exist_ok=True)
 
 _DEV_JWT_FALLBACK = "SyncStreamSecretKeyMustBeAtLeast256BitsLongForHMACSHA256AlgorithmSyncStreamSecretKeyMustBeAtLeast256BitsLongForHMACSHA256Algorithm"
 JWT_SECRET = os.getenv("JWT_SECRET", _DEV_JWT_FALLBACK)
@@ -261,6 +267,7 @@ def _is_production_runtime() -> bool:
         os.getenv("RENDER", "").lower() == "true"
         or os.getenv("ENVIRONMENT", "").lower() == "production"
         or os.getenv("PRODUCTION", "").lower() == "true"
+        or os.getenv("VERCEL_ENV", "").strip().lower() == "production"
         or bool(os.getenv("K_SERVICE", "").strip())
     )
 
@@ -862,6 +869,7 @@ def _extract_client_ip(request: Request) -> str:
     trust_proxy = (
         os.getenv("TRUST_PROXY_HEADERS", "").lower() == "true"
         or os.getenv("RENDER", "").lower() == "true"
+        or _is_vercel_runtime()
         or bool(os.getenv("K_SERVICE", "").strip())
     )
     if trust_proxy:
@@ -1351,9 +1359,16 @@ async def get_active_members_async(room_code: str) -> set[str]:
 # REST Endpoints
 @app.get("/health")
 async def health_check():
+    runtime = (
+        "vercel"
+        if _is_vercel_runtime()
+        else ("cloud_run" if os.getenv("K_SERVICE", "").strip() else "standard")
+    )
     return {
         "status": "ok",
         "service": "movbee-backend",
+        "runtime": runtime,
+        "ephemeralFilesystem": _is_vercel_runtime() or bool(os.getenv("K_SERVICE", "").strip()),
         "bridge": browser_control_plane.get_bridge_health(),
         "storage": get_storage_health_summary(),
     }

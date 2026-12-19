@@ -32,6 +32,10 @@ def get_worker_secret() -> str:
     return os.getenv("BROWSER_WORKER_SECRET", BROWSER_WORKER_SECRET).strip()
 
 
+def is_vercel_runtime() -> bool:
+    return os.getenv("VERCEL", "").strip() == "1"
+
+
 def get_bridge_mode() -> str:
     raw = os.getenv("BROWSER_BRIDGE_MODE", "on_demand").strip().lower()
     return raw if raw in {"on_demand", "eager"} else "on_demand"
@@ -436,9 +440,12 @@ class BrowserControlPlane:
         )
 
     def get_bridge_health(self) -> dict[str, Any]:
+        serverless = is_vercel_runtime()
         return {
             "configured": bool(get_worker_secret()),
-            "mode": get_bridge_mode(),
+            "mode": "serverless" if serverless else get_bridge_mode(),
+            "serverlessMode": serverless,
+            "backgroundLoopsSupported": not serverless,
             "bridgeActive": self.is_bridge_running(),
             "shuttingDown": self._shutting_down,
             "eventsConnected": self.worker_events_connected,
@@ -640,8 +647,11 @@ class BrowserControlPlane:
                 status_code=503,
                 detail="Browser control plane is shutting down.",
             )
-        was_running = self.is_bridge_running()
         self._mark_demand()
+        if is_vercel_runtime():
+            # Vercel serverless functions cannot maintain perpetual background WebSocket loops.
+            return
+        was_running = self.is_bridge_running()
         await self._ensure_bridge_tasks_started()
         if not was_running:
             logger.info("Started on-demand browser worker bridge (reason=%s).", reason)
