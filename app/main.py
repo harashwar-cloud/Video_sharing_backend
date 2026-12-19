@@ -239,7 +239,7 @@ UPLOAD_DIR = os.path.abspath(
     os.getenv("UPLOAD_DIR") or default_upload_dir
 )
 
-os.makedirs(UPLOAD_DIR, exist_ok=True)
+os.mkdir(UPLOAD_DIR, exist_ok=True)
 
 
 # Disposable Drive cache directory — defaults to /tmp on Cloud Run
@@ -249,7 +249,7 @@ _default_cache_dir = (
     else os.path.join(os.path.dirname(__file__), "cache")
 )
 CACHE_DIR = os.path.abspath(os.getenv("CACHE_DIR") or _default_cache_dir)
-os.makedirs(CACHE_DIR, exist_ok=True)
+os.mkdir(CACHE_DIR, exist_ok=True)
 
 _DEV_JWT_FALLBACK = "SyncStreamSecretKeyMustBeAtLeast256BitsLongForHMACSHA256AlgorithmSyncStreamSecretKeyMustBeAtLeast256BitsLongForHMACSHA256Algorithm"
 JWT_SECRET = os.getenv("JWT_SECRET", _DEV_JWT_FALLBACK)
