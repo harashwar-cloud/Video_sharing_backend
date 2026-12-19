@@ -2052,6 +2052,18 @@ async def _fetch_public_drive_small_text_web(
 _STREAM_CLIENT_POOL: dict[int, httpx.AsyncClient] = {}
 
 
+async def close_drive_stream_clients() -> None:
+    """Close pooled HTTP streaming clients during application shutdown."""
+    clients = list(_STREAM_CLIENT_POOL.values())
+    _STREAM_CLIENT_POOL.clear()
+    for client in clients:
+        try:
+            if not client.is_closed:
+                await client.aclose()
+        except Exception:
+            pass
+
+
 def _acquire_drive_stream_client(http_client: httpx.AsyncClient | None) -> tuple[httpx.AsyncClient, bool]:
     """Reuse a keep-alive pooled httpx.AsyncClient in production while honoring caller/test clients."""
     if http_client is not None:

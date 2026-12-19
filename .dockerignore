@@ -1,0 +1,35 @@
+# Secrets & local environment files (never bake into image)
+.env
+.env.*
+!.env.example
+!.env.template
+
+# Version control & editor artifacts
+.git/
+.gitignore
+.idea/
+.vscode/
+
+# Python environments & caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local databases, logs & ephemeral media files
+*.db
+*.sqlite
+*.sqlite*
+*.log
+app/uploads/
+app/cache/
+uploads/
+cache/
+
+# Tests & repo docs not needed in runtime image
+tests/

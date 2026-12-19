@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import random
 import struct
 import time
 import uuid
@@ -29,6 +30,20 @@ def get_worker_url() -> str:
 
 def get_worker_secret() -> str:
     return os.getenv("BROWSER_WORKER_SECRET", BROWSER_WORKER_SECRET).strip()
+
+
+def get_bridge_mode() -> str:
+    raw = os.getenv("BROWSER_BRIDGE_MODE", "on_demand").strip().lower()
+    return raw if raw in {"on_demand", "eager"} else "on_demand"
+
+
+def get_bridge_idle_timeout_seconds() -> float:
+    raw = os.getenv("BROWSER_BRIDGE_IDLE_TIMEOUT_SECONDS", "60").strip()
+    try:
+        val = float(raw)
+    except ValueError:
+        return 60.0
+    return max(0.0, val)
 
 
 def worker_headers() -> dict[str, str]:
@@ -365,6 +380,87 @@ class BrowserControlPlane:
         self._last_adapt_sent_at: dict[tuple[str, bool, str], float] = {}
         self._last_be_video_drops: dict[tuple[str, bool, str], int] = {}
         self._last_viewer_presence: dict[tuple[str, str, str], int] = {}
+        self._shutting_down: bool = False
+        self._bridge_lock_state: Optional[tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = None
+        self._idle_shutdown_task: Optional[asyncio.Task] = None
+        self._last_demand_at: float = 0.0
+        self._events_gen: int = 0
+        self._video_gen: int = 0
+        self._audio_gen: int = 0
+        self.worker_events_connected: bool = False
+        self.worker_video_connected: bool = False
+        self.worker_audio_connected: bool = False
+        self.worker_events_last_msg_at: Optional[float] = None
+        self.worker_video_last_frame_at: Optional[float] = None
+        self.worker_audio_last_pkt_at: Optional[float] = None
+        self.worker_reconnect_attempts: dict[str, int] = {"events": 0, "video": 0, "audio": 0}
+        self.worker_last_error: dict[str, Optional[str]] = {"events": None, "video": None, "audio": None}
+
+    def _get_bridge_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._bridge_lock_state is None or self._bridge_lock_state[0] is not loop:
+            self._bridge_lock_state = (loop, asyncio.Lock())
+        return self._bridge_lock_state[1]
+
+    @staticmethod
+    def _compute_reconnect_delay(attempt: int, *, base: float = 2.0, cap: float = 30.0) -> float:
+        exp_delay = min(cap, base * (2 ** min(max(attempt, 0), 5)))
+        jittered = exp_delay * random.uniform(0.8, 1.2)
+        return max(0.5, min(cap * 1.2, jittered))
+
+    async def _wait_retry_or_stop(self, delay: float) -> bool:
+        stop_ev = self._stop_event
+        if stop_ev.is_set():
+            return True
+        try:
+            await asyncio.wait_for(stop_ev.wait(), timeout=delay)
+            return True
+        except asyncio.TimeoutError:
+            return False
+        except RuntimeError:
+            # Event bound to a previous event loop across isolated test runs
+            await asyncio.sleep(min(delay, 0.05))
+            return False
+
+    def has_active_browser_clients(self) -> bool:
+        return bool(
+            any(self.clients.values())
+            or any(self.video_clients.values())
+            or any(self.audio_clients.values())
+        )
+
+    def is_bridge_running(self) -> bool:
+        return any(
+            task is not None and not task.done()
+            for task in (self._worker_task, self._worker_video_task, self._worker_audio_task)
+        )
+
+    def get_bridge_health(self) -> dict[str, Any]:
+        return {
+            "configured": bool(get_worker_secret()),
+            "mode": get_bridge_mode(),
+            "bridgeActive": self.is_bridge_running(),
+            "shuttingDown": self._shutting_down,
+            "eventsConnected": self.worker_events_connected,
+            "videoConnected": self.worker_video_connected,
+            "audioConnected": self.worker_audio_connected,
+            "activeControlClients": sum(len(v) for v in self.clients.values()),
+            "activeVideoClients": sum(len(v) for v in self.video_clients.values()),
+            "activeAudioClients": sum(len(v) for v in self.audio_clients.values()),
+            "videoFramesForwarded": self.video_frames_forwarded,
+            "invalidBinaryFrames": self.invalid_binary_frames,
+            "reconnectAttempts": dict(self.worker_reconnect_attempts),
+        }
+
+    def _cancel_idle_shutdown_task(self) -> None:
+        task = self._idle_shutdown_task
+        self._idle_shutdown_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _mark_demand(self) -> None:
+        self._last_demand_at = time.monotonic()
+        self._cancel_idle_shutdown_task()
 
     async def sync_viewer_presence(
         self,
@@ -518,8 +614,102 @@ class BrowserControlPlane:
             perms.download_allowed_users.add(host_username)
         return perms
 
+    async def prepare_on_demand_bridge(self) -> None:
+        """Initialize bridge lifecycle state without spawning idle loops at startup."""
+        self._shutting_down = False
+        self._stop_event = asyncio.Event()
+        self._cancel_idle_shutdown_task()
+        if self._http_client_lock is None:
+            self._http_client_lock = asyncio.Lock()
+
+    async def _ensure_bridge_tasks_started(self) -> None:
+        async with self._get_bridge_lock():
+            if self._shutting_down or self._stop_event.is_set():
+                return
+            if self._worker_task is None or self._worker_task.done():
+                self._worker_task = asyncio.create_task(self._worker_events_loop())
+            if self._worker_video_task is None or self._worker_video_task.done():
+                self._worker_video_task = asyncio.create_task(self._worker_video_loop())
+            if self._worker_audio_task is None or self._worker_audio_task.done():
+                self._worker_audio_task = asyncio.create_task(self._worker_audio_loop())
+
+    async def ensure_worker_bridge_started(self, *, reason: str = "demand") -> None:
+        """Start the 3 worker bridge loops on demand when browser activity begins."""
+        if self._shutting_down or self._stop_event.is_set():
+            raise HTTPException(
+                status_code=503,
+                detail="Browser control plane is shutting down.",
+            )
+        was_running = self.is_bridge_running()
+        self._mark_demand()
+        await self._ensure_bridge_tasks_started()
+        if not was_running:
+            logger.info("Started on-demand browser worker bridge (reason=%s).", reason)
+
+    def _schedule_idle_shutdown_if_empty(self) -> None:
+        if self._shutting_down or get_bridge_mode() != "on_demand":
+            return
+        if self.has_active_browser_clients() or not self.is_bridge_running():
+            return
+        idle_timeout = get_bridge_idle_timeout_seconds()
+        if idle_timeout <= 0.0:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._cancel_idle_shutdown_task()
+        scheduled_at = self._last_demand_at
+
+        async def _idle_watchdog() -> None:
+            try:
+                await asyncio.sleep(idle_timeout)
+                if self._shutting_down or self.has_active_browser_clients():
+                    return
+                if self._last_demand_at > scheduled_at:
+                    return
+                await self._pause_idle_bridge()
+            except asyncio.CancelledError:
+                return
+
+        self._idle_shutdown_task = loop.create_task(_idle_watchdog())
+
+    async def _pause_idle_bridge(self) -> None:
+        """Pause worker bridge tasks during idle periods so request-based CPU can throttle cleanly."""
+        running_loop = asyncio.get_running_loop()
+        async with self._get_bridge_lock():
+            if self._shutting_down or self.has_active_browser_clients():
+                return
+            self._stop_event.set()
+            for attr in ("_worker_task", "_worker_video_task", "_worker_audio_task"):
+                task = getattr(self, attr)
+                if task is not None:
+                    task.cancel()
+                    if task.get_loop() is running_loop:
+                        try:
+                            await task
+                        except asyncio.CancelledError:
+                            pass
+                    setattr(self, attr, None)
+            self.worker_events_connected = False
+            self.worker_video_connected = False
+            self.worker_audio_connected = False
+            client = self._http_client
+            self._http_client = None
+            if client is not None and not client.is_closed:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
+            # Reset stop_event because this was an idle pause, not process shutdown
+            if not self._shutting_down:
+                self._stop_event = asyncio.Event()
+            logger.info("Paused idle browser worker bridge loops cleanly.")
+
     async def start_worker_bridge(self) -> None:
-        self._stop_event.clear()
+        self._shutting_down = False
+        self._stop_event = asyncio.Event()
+        self._mark_demand()
         self._http_client_lock = asyncio.Lock()
         try:
             if self._http_client is None or self._http_client.is_closed:
@@ -527,36 +717,46 @@ class BrowserControlPlane:
         except Exception as exc:
             logger.warning(f"Failed to initialize persistent worker HTTP client on startup: {exc}")
             self._http_client = None
-        if self._worker_task is None:
-            self._worker_task = asyncio.create_task(self._worker_events_loop())
-        if self._worker_video_task is None:
-            self._worker_video_task = asyncio.create_task(self._worker_video_loop())
-        if self._worker_audio_task is None:
-            self._worker_audio_task = asyncio.create_task(self._worker_audio_loop())
+        await self._ensure_bridge_tasks_started()
 
     async def stop_worker_bridge(self) -> None:
+        running_loop = asyncio.get_running_loop()
+        self._shutting_down = True
         self._stop_event.set()
-        if self._worker_task:
-            self._worker_task.cancel()
-            try:
-                await self._worker_task
-            except asyncio.CancelledError:
-                pass
-            self._worker_task = None
-        if self._worker_video_task:
-            self._worker_video_task.cancel()
-            try:
-                await self._worker_video_task
-            except asyncio.CancelledError:
-                pass
-            self._worker_video_task = None
-        if self._worker_audio_task:
-            self._worker_audio_task.cancel()
-            try:
-                await self._worker_audio_task
-            except asyncio.CancelledError:
-                pass
-            self._worker_audio_task = None
+        idle_task = self._idle_shutdown_task
+        self._idle_shutdown_task = None
+        if idle_task is not None and not idle_task.done():
+            idle_task.cancel()
+            if idle_task.get_loop() is running_loop:
+                try:
+                    await idle_task
+                except asyncio.CancelledError:
+                    pass
+        for attr in ("_worker_task", "_worker_video_task", "_worker_audio_task"):
+            task = getattr(self, attr)
+            if task is not None:
+                task.cancel()
+                if task.get_loop() is running_loop:
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+                setattr(self, attr, None)
+        self.worker_events_connected = False
+        self.worker_video_connected = False
+        self.worker_audio_connected = False
+
+        # Close active browser control/video/audio WebSocket sessions gracefully on SIGTERM
+        for pool in (self.clients, self.video_clients, self.audio_clients):
+            for room_code in list(pool.keys()):
+                room_set = pool.pop(room_code, set())
+                for member in list(room_set):
+                    await member.stop_sender()
+                    try:
+                        await member.websocket.close(code=1001, reason="Server shutting down")
+                    except Exception:
+                        pass
+
         client = self._http_client
         self._http_client = None
         self._http_client_lock = None
@@ -567,13 +767,26 @@ class BrowserControlPlane:
                 logger.warning(f"Failed to close worker HTTP client cleanly: {exc}")
 
     async def _worker_events_loop(self) -> None:
-        while not self._stop_event.is_set():
+        self._events_gen += 1
+        my_gen = self._events_gen
+        attempt = 0
+        had_connected_once = False
+        while not self._stop_event.is_set() and self._events_gen == my_gen:
+            # Preserve test-injected FakeWorkerWS doubles without overwriting
+            if self._worker_events_ws is not None and not self.worker_events_connected:
+                if await self._wait_retry_or_stop(2.0):
+                    break
+                continue
             secret = get_worker_secret()
             if not secret:
-                await asyncio.sleep(2.0)
+                delay = self._compute_reconnect_delay(attempt)
+                attempt += 1
+                if await self._wait_retry_or_stop(delay):
+                    break
                 continue
             worker_http = get_worker_url()
             ws_url = worker_http.replace("https://", "wss://").replace("http://", "ws://") + "/internal/events"
+            connected_at = 0.0
             try:
                 try:
                     async with websockets.connect(
@@ -583,10 +796,17 @@ class BrowserControlPlane:
                         ping_timeout=10,
                     ) as ws:
                         self._worker_events_ws = ws
-                        logger.info("Connected to local browser worker event stream.")
+                        self.worker_events_connected = True
+                        self.worker_reconnect_attempts["events"] = 0
+                        self.worker_last_error["events"] = None
+                        attempt = 0
+                        had_connected_once = True
+                        connected_at = time.monotonic()
+                        logger.info("Connected to browser worker event stream.")
                         await self.broadcast_worker_status(connected=True)
-                        while not self._stop_event.is_set():
+                        while not self._stop_event.is_set() and self._events_gen == my_gen:
                             raw = await ws.recv()
+                            self.worker_events_last_msg_at = time.monotonic()
                             if isinstance(raw, (bytes, bytearray)):
                                 await self._route_worker_binary_frame(bytes(raw))
                                 continue
@@ -599,7 +819,10 @@ class BrowserControlPlane:
                                 continue
                             await self._route_worker_event(msg, raw_text=raw if isinstance(raw, str) else None)
                 finally:
-                    self._worker_events_ws = None
+                    if self._events_gen == my_gen:
+                        if self.worker_events_connected or isinstance(self._worker_events_ws, websockets.ClientConnection):
+                            self._worker_events_ws = None
+                        self.worker_events_connected = False
                     for aid, fut in list(self._pending_ws_actions.items()):
                         self._pending_ws_actions.pop(aid, None)
                         if not fut.done():
@@ -607,18 +830,41 @@ class BrowserControlPlane:
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                logger.warning(f"Browser worker event bridge disconnected: {exc}")
-                await self.broadcast_worker_status(connected=False, message="Browser worker disconnected; reconnecting...")
-                await asyncio.sleep(2.0)
+                self.worker_last_error["events"] = str(exc)
+                if connected_at and (time.monotonic() - connected_at) >= 5.0:
+                    attempt = 0
+                attempt += 1
+                self.worker_reconnect_attempts["events"] = attempt
+                delay = self._compute_reconnect_delay(attempt - 1)
+                logger.warning(
+                    "Browser worker event bridge disconnected (%s); retrying in %.1fs (attempt=%d).",
+                    exc,
+                    delay,
+                    attempt,
+                )
+                if had_connected_once:
+                    await self.broadcast_worker_status(
+                        connected=False,
+                        message="Browser worker disconnected; reconnecting...",
+                    )
+                if await self._wait_retry_or_stop(delay):
+                    break
 
     async def _worker_video_loop(self) -> None:
-        while not self._stop_event.is_set():
+        self._video_gen += 1
+        my_gen = self._video_gen
+        attempt = 0
+        while not self._stop_event.is_set() and self._video_gen == my_gen:
             secret = get_worker_secret()
             if not secret:
-                await asyncio.sleep(2.0)
+                delay = self._compute_reconnect_delay(attempt)
+                attempt += 1
+                if await self._wait_retry_or_stop(delay):
+                    break
                 continue
             worker_http = get_worker_url()
             ws_url = worker_http.replace("https://", "wss://").replace("http://", "ws://") + "/internal/video"
+            connected_at = 0.0
             try:
                 try:
                     async with websockets.connect(
@@ -628,9 +874,15 @@ class BrowserControlPlane:
                         ping_timeout=10,
                     ) as ws:
                         self._worker_video_ws = ws
-                        logger.info("Connected to local browser worker dedicated video stream.")
-                        while not self._stop_event.is_set():
+                        self.worker_video_connected = True
+                        self.worker_reconnect_attempts["video"] = 0
+                        self.worker_last_error["video"] = None
+                        attempt = 0
+                        connected_at = time.monotonic()
+                        logger.info("Connected to browser worker dedicated video stream.")
+                        while not self._stop_event.is_set() and self._video_gen == my_gen:
                             raw = await ws.recv()
+                            self.worker_video_last_frame_at = time.monotonic()
                             if isinstance(raw, (bytes, bytearray)):
                                 await self._route_worker_binary_frame(bytes(raw))
                             elif isinstance(raw, str):
@@ -640,12 +892,21 @@ class BrowserControlPlane:
                                 except Exception:
                                     pass
                 finally:
-                    self._worker_video_ws = None
+                    if self._video_gen == my_gen:
+                        self._worker_video_ws = None
+                        self.worker_video_connected = False
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                logger.debug(f"Browser worker video bridge disconnected: {exc}")
-                await asyncio.sleep(2.0)
+                self.worker_last_error["video"] = str(exc)
+                if connected_at and (time.monotonic() - connected_at) >= 5.0:
+                    attempt = 0
+                attempt += 1
+                self.worker_reconnect_attempts["video"] = attempt
+                delay = self._compute_reconnect_delay(attempt - 1)
+                logger.debug("Browser worker video bridge disconnected (%s); retrying in %.1fs.", exc, delay)
+                if await self._wait_retry_or_stop(delay):
+                    break
 
     async def _reset_connected_audio_clients(self) -> None:
         reset_pkt = struct.pack("!BId", 2, 0, 0.0)
@@ -661,60 +922,84 @@ class BrowserControlPlane:
                         pass
 
     async def _worker_audio_loop(self) -> None:
+        self._audio_gen += 1
+        my_gen = self._audio_gen
         had_connection = False
-        while not self._stop_event.is_set():
+        attempt = 0
+        while not self._stop_event.is_set() and self._audio_gen == my_gen:
             secret = get_worker_secret()
             if not secret:
-                await asyncio.sleep(2.0)
+                delay = self._compute_reconnect_delay(attempt)
+                attempt += 1
+                if await self._wait_retry_or_stop(delay):
+                    break
                 continue
             worker_http = get_worker_url()
             ws_url = worker_http.replace("https://", "wss://").replace("http://", "ws://") + "/internal/audio"
+            connected_at = 0.0
             try:
-                async with websockets.connect(
-                    ws_url,
-                    additional_headers={"X-Worker-Secret": secret},
-                    ping_interval=15,
-                    ping_timeout=10,
-                ) as ws:
-                    logger.info("Connected to local browser worker audio stream.")
-                    if had_connection:
-                        await self._reset_connected_audio_clients()
-                    had_connection = True
-                    while not self._stop_event.is_set():
-                        raw = await ws.recv()
-                        if not isinstance(raw, (bytes, bytearray)) or len(raw) < 2:
-                            continue
-                        (hdr_len,) = struct.unpack("!H", raw[:2])
-                        if hdr_len == 0xFFFF and len(raw) >= 18:
-                            ver, flags, seq, ts_ms, room_len, owner_len = struct.unpack("!BBIdBB", raw[2:18])
-                            off = 18
-                            if ver != 1 or len(raw) < off + room_len + owner_len:
+                try:
+                    async with websockets.connect(
+                        ws_url,
+                        additional_headers={"X-Worker-Secret": secret},
+                        ping_interval=15,
+                        ping_timeout=10,
+                    ) as ws:
+                        self.worker_audio_connected = True
+                        self.worker_reconnect_attempts["audio"] = 0
+                        self.worker_last_error["audio"] = None
+                        attempt = 0
+                        connected_at = time.monotonic()
+                        logger.info("Connected to browser worker audio stream.")
+                        if had_connection:
+                            await self._reset_connected_audio_clients()
+                        had_connection = True
+                        while not self._stop_event.is_set() and self._audio_gen == my_gen:
+                            raw = await ws.recv()
+                            self.worker_audio_last_pkt_at = time.monotonic()
+                            if not isinstance(raw, (bytes, bytearray)) or len(raw) < 2:
                                 continue
-                            room_code = bytes(raw[off : off + room_len]).decode("utf-8")
-                            off += room_len
-                            owner_username = bytes(raw[off : off + owner_len]).decode("utf-8") if owner_len else ""
-                            off += owner_len
-                            await self._route_worker_audio_fields(
-                                room_code=room_code,
-                                is_private=bool(flags & 1),
-                                owner_username=owner_username,
-                                is_reset=bool(flags & 2),
-                                seq=seq,
-                                ts_ms=ts_ms,
-                                opus_bytes=bytes(raw[off:]),
-                                is_youtube=bool(flags & 4),
-                            )
-                        else:
-                            if len(raw) < 2 + hdr_len:
-                                continue
-                            meta = json.loads(raw[2 : 2 + hdr_len].decode("utf-8"))
-                            opus_bytes = bytes(raw[2 + hdr_len :])
-                            await self._route_worker_audio(meta, opus_bytes)
+                            (hdr_len,) = struct.unpack("!H", raw[:2])
+                            if hdr_len == 0xFFFF and len(raw) >= 18:
+                                ver, flags, seq, ts_ms, room_len, owner_len = struct.unpack("!BBIdBB", raw[2:18])
+                                off = 18
+                                if ver != 1 or len(raw) < off + room_len + owner_len:
+                                    continue
+                                room_code = bytes(raw[off : off + room_len]).decode("utf-8")
+                                off += room_len
+                                owner_username = bytes(raw[off : off + owner_len]).decode("utf-8") if owner_len else ""
+                                off += owner_len
+                                await self._route_worker_audio_fields(
+                                    room_code=room_code,
+                                    is_private=bool(flags & 1),
+                                    owner_username=owner_username,
+                                    is_reset=bool(flags & 2),
+                                    seq=seq,
+                                    ts_ms=ts_ms,
+                                    opus_bytes=bytes(raw[off:]),
+                                    is_youtube=bool(flags & 4),
+                                )
+                            else:
+                                if len(raw) < 2 + hdr_len:
+                                    continue
+                                meta = json.loads(raw[2 : 2 + hdr_len].decode("utf-8"))
+                                opus_bytes = bytes(raw[2 + hdr_len :])
+                                await self._route_worker_audio(meta, opus_bytes)
+                finally:
+                    if self._audio_gen == my_gen:
+                        self.worker_audio_connected = False
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                logger.debug(f"Browser worker audio bridge disconnected: {exc}")
-                await asyncio.sleep(2.0)
+                self.worker_last_error["audio"] = str(exc)
+                if connected_at and (time.monotonic() - connected_at) >= 5.0:
+                    attempt = 0
+                attempt += 1
+                self.worker_reconnect_attempts["audio"] = attempt
+                delay = self._compute_reconnect_delay(attempt - 1)
+                logger.debug("Browser worker audio bridge disconnected (%s); retrying in %.1fs.", exc, delay)
+                if await self._wait_retry_or_stop(delay):
+                    break
 
     async def _route_worker_audio_fields(
         self,
@@ -1002,6 +1287,7 @@ class BrowserControlPlane:
             )
         except Exception:
             pass
+        self._schedule_idle_shutdown_if_empty()
 
     async def _sync_download_perms_to_worker(self, room_code: str, perms: RoomBrowserPermissions) -> None:
         await self.call_worker(
@@ -1136,6 +1422,9 @@ class BrowserControlPlane:
                 finally:
                     self._pending_ws_actions.pop(action_id, None)
 
+        if expect_ack or ws is not None:
+            if not self._shutting_down:
+                self._mark_demand()
         t_http = time.perf_counter()
         res = await self.call_worker(
             "POST",
@@ -1256,6 +1545,7 @@ def build_browser_router(
 
         eff_youtube = bool(isYouTube and not isPrivate)
         perms = control_plane.get_or_init_permissions(code, host_username)
+        await control_plane.ensure_worker_bridge_started(reason="http:ensure_session")
         await control_plane._sync_download_perms_to_worker(code, perms)
 
         state = await control_plane.call_worker(
@@ -1312,6 +1602,7 @@ def build_browser_router(
                 "username": target_user,
             },
         )
+        control_plane._schedule_idle_shutdown_if_empty()
         return res
 
     @router.get("/api/rooms/{code}/browser/permissions")
@@ -1372,6 +1663,7 @@ def build_browser_router(
         else:
             perms.download_allowed_users.discard(target)
 
+        await control_plane.ensure_worker_bridge_started(reason="http:download_permission")
         await control_plane._sync_download_perms_to_worker(code, perms)
         await control_plane.broadcast_permissions(code)
         return perms.to_dict()
@@ -1408,6 +1700,7 @@ def build_browser_router(
             if "sharedLoginEnabled" in policy_dict:
                 perms.shared_login_enabled = bool(policy_dict["sharedLoginEnabled"])
 
+        await control_plane.ensure_worker_bridge_started(reason="http:policy")
         state = await control_plane.call_worker(
             "POST",
             "/internal/sessions/policy",
@@ -1435,6 +1728,7 @@ def build_browser_router(
         host_username = _extract_host_username(room)
 
         perms = control_plane.get_or_init_permissions(code, host_username)
+        await control_plane.ensure_worker_bridge_started(reason="http:clear_history")
         state = await control_plane.call_worker(
             "POST",
             "/internal/sessions/history/clear",
@@ -1468,6 +1762,7 @@ def build_browser_router(
             )
 
         payload = {k: v for k, v in req.model_dump().items() if k not in ("isPrivate", "isYouTube") and v is not None}
+        await control_plane.ensure_worker_bridge_started(reason="http:action")
         res = await control_plane.call_worker(
             "POST",
             "/internal/sessions/action",
@@ -1621,6 +1916,7 @@ def build_browser_router(
                     "connected": False,
                     "message": exc.detail,
                 }))
+            await control_plane.ensure_worker_bridge_started(reason=f"ws:control:{code}")
 
             MAX_ACTION_QUEUE_SIZE = 100
             _NON_BLOCKING_NAV_ACTIONS = {"navigate", "reload", "back", "forward"}
@@ -1865,6 +2161,7 @@ def build_browser_router(
                 )
                 if not still_connected:
                     await control_plane.handle_user_disconnected(code, client_entry.username)
+                control_plane._schedule_idle_shutdown_if_empty()
 
     @router.websocket("/ws-browser/{code}/video")
     async def browser_video_websocket(websocket: WebSocket, code: str):
@@ -1906,6 +2203,7 @@ def build_browser_router(
                 video_auth_payload["clientId"] = client_id
             await websocket.send_text(json.dumps(video_auth_payload))
             video_entry.start_sender()
+            await control_plane.ensure_worker_bridge_started(reason=f"ws:video:{code}")
 
             while True:
                 raw = await websocket.receive_text()
@@ -1942,6 +2240,7 @@ def build_browser_router(
                     room_set.discard(video_entry)
                     if not room_set:
                         control_plane.video_clients.pop(code, None)
+                control_plane._schedule_idle_shutdown_if_empty()
 
     @router.websocket("/ws-browser/{code}/audio")
     async def browser_audio_websocket(websocket: WebSocket, code: str):
@@ -1983,6 +2282,7 @@ def build_browser_router(
                 audio_auth_payload["clientId"] = client_id
             await websocket.send_text(json.dumps(audio_auth_payload))
             audio_entry.start_sender()
+            await control_plane.ensure_worker_bridge_started(reason=f"ws:audio:{code}")
 
             while True:
                 raw = await websocket.receive_text()
@@ -2020,5 +2320,6 @@ def build_browser_router(
                     room_set.discard(audio_entry)
                     if not room_set:
                         control_plane.audio_clients.pop(code, None)
+                control_plane._schedule_idle_shutdown_if_empty()
 
     return router

@@ -104,6 +104,7 @@ class VideoRepository:
             "roomCode": doc.get("roomCode"),
             "mediaCategory": doc.get("mediaCategory") or ("video" if playable else "document"),
             "isPlayableVideo": playable,
+            "storageProvider": doc.get("storageProvider") or ("drive" if doc.get("source") == "drive" else "local"),
         }
 
     @staticmethod
@@ -156,6 +157,9 @@ class VideoRepository:
         room_code: str | None = None,
         media_category: str = "video",
         legacy_id: int | None = None,
+        storage_provider: str | None = None,
+        gcs_bucket: str | None = None,
+        gcs_object_key: str | None = None,
     ) -> dict[str, Any]:
         if source not in VALID_VIDEO_SOURCES:
             raise ValueError(f"Unsupported video source '{source}'.")
@@ -188,6 +192,12 @@ class VideoRepository:
             doc["roomCode"] = str(room_code).strip().upper()
         if legacy_id is not None:
             doc["legacyId"] = int(legacy_id)
+        if storage_provider:
+            doc["storageProvider"] = str(storage_provider).strip().lower()
+        if gcs_bucket:
+            doc["gcsBucket"] = str(gcs_bucket).strip()
+        if gcs_object_key:
+            doc["gcsObjectKey"] = str(gcs_object_key).strip()
 
         try:
             result = await self.collection.insert_one(doc)

@@ -11,6 +11,8 @@ import math
 import asyncio
 import ipaddress
 import threading
+import tempfile
+import urllib.parse
 import anyio
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
@@ -31,7 +33,7 @@ from bson import ObjectId
 from pymongo import MongoClient
 from sqlalchemy.orm import make_transient_to_detached
 from sqlalchemy.orm.attributes import set_committed_value
-from .browser_control import BrowserControlPlane, build_browser_router
+from .browser_control import BrowserControlPlane, build_browser_router, get_bridge_mode
 from .init_runtime_indexes import ensure_runtime_indexes
 from .database import (
     engine,
@@ -91,6 +93,7 @@ from .services.google_drive_service import (
     DriveValidationError,
     build_google_drive_oauth_url,
     classify_drive_video_metadata,
+    close_drive_stream_clients,
     consume_google_drive_oauth_state,
     exchange_drive_oauth_code,
     fetch_drive_small_text,
@@ -114,6 +117,23 @@ from .services.google_drive_service import (
     verify_playback_cookie_token,
     verify_playback_stream_grant,
 )
+from .services.storage_service import (
+    StorageConfigurationError,
+    StorageObjectNotFoundError,
+    build_gcs_object_key,
+    delete_gcs_object,
+    generate_gcs_signed_upload_url,
+    get_gcs_blob_metadata,
+    get_gcs_bucket,
+    get_gcs_signed_url_expiration_seconds,
+    get_storage_health_summary,
+    inspect_gcs_object,
+    is_gcs_enabled,
+    iter_gcs_range_chunks,
+    sign_gcs_upload_token,
+    upload_local_file_to_gcs,
+    verify_gcs_upload_token,
+)
 
 browser_control_plane = BrowserControlPlane()
 
@@ -121,7 +141,10 @@ browser_control_plane = BrowserControlPlane()
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI):
     _require_production_jwt_secret()
-    await browser_control_plane.start_worker_bridge()
+    if get_bridge_mode() == "eager":
+        await browser_control_plane.start_worker_bridge()
+    else:
+        await browser_control_plane.prepare_on_demand_bridge()
     mongo_ok = await connect_to_mongo()
     mongo_db = get_mongo_database() if mongo_ok else None
     fastapi_app.state.mongo_db = mongo_db
@@ -152,6 +175,8 @@ async def lifespan(fastapi_app: FastAPI):
         yield
     finally:
         fastapi_app.state.mongo_db = None
+        await room_manager.close_all_connections(code=1001, reason="Server shutting down")
+        await close_drive_stream_clients()
         _close_sync_mongo_client()
         await close_mongo_connection()
         await browser_control_plane.stop_worker_bridge()
@@ -199,12 +224,19 @@ async def general_exception_handler(request: Request, exc: Exception):
         content={"message": "An unexpected error occurred. Please try again."},
     )
 
-# Upload directory
-UPLOAD_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "uploads"))
+# Upload directory (used for local dev/tests and when GCS_BUCKET is unset)
+UPLOAD_DIR = os.path.abspath(
+    os.getenv("UPLOAD_DIR") or os.path.join(os.path.dirname(__file__), "uploads")
+)
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-# Drive video cache directory  —  downloaded once, served to all viewers
-CACHE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "cache"))
+# Disposable Drive cache directory — defaults to /tmp on Cloud Run
+_default_cache_dir = (
+    os.path.join(tempfile.gettempdir(), "movbee_cache")
+    if os.getenv("K_SERVICE", "").strip()
+    else os.path.join(os.path.dirname(__file__), "cache")
+)
+CACHE_DIR = os.path.abspath(os.getenv("CACHE_DIR") or _default_cache_dir)
 os.makedirs(CACHE_DIR, exist_ok=True)
 
 _DEV_JWT_FALLBACK = "SyncStreamSecretKeyMustBeAtLeast256BitsLongForHMACSHA256AlgorithmSyncStreamSecretKeyMustBeAtLeast256BitsLongForHMACSHA256Algorithm"
@@ -217,6 +249,7 @@ def _is_production_runtime() -> bool:
         os.getenv("RENDER", "").lower() == "true"
         or os.getenv("ENVIRONMENT", "").lower() == "production"
         or os.getenv("PRODUCTION", "").lower() == "true"
+        or bool(os.getenv("K_SERVICE", "").strip())
     )
 
 
@@ -817,6 +850,7 @@ def _extract_client_ip(request: Request) -> str:
     trust_proxy = (
         os.getenv("TRUST_PROXY_HEADERS", "").lower() == "true"
         or os.getenv("RENDER", "").lower() == "true"
+        or bool(os.getenv("K_SERVICE", "").strip())
     )
     if trust_proxy:
         forwarded = request.headers.get("x-forwarded-for", "")
@@ -903,6 +937,22 @@ class LocalVideoMetadataRequest(BaseModel):
     size: int
     duration: float
     resolution: Optional[str] = "Unknown"
+    checksum: Optional[str] = None
+
+
+class SignedVideoUploadInitRequest(BaseModel):
+    fileName: str
+    contentType: Optional[str] = "video/mp4"
+    fileSize: Optional[int] = None
+    title: Optional[str] = None
+    description: Optional[str] = None
+
+
+class SignedVideoUploadCompleteRequest(BaseModel):
+    uploadToken: str
+    title: Optional[str] = None
+    description: Optional[str] = None
+    duration: Optional[float] = None
     checksum: Optional[str] = None
 
 # Video serializer
@@ -1289,7 +1339,12 @@ async def get_active_members_async(room_code: str) -> set[str]:
 # REST Endpoints
 @app.get("/health")
 async def health_check():
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "service": "movbee-backend",
+        "bridge": browser_control_plane.get_bridge_health(),
+        "storage": get_storage_health_summary(),
+    }
 
 
 @app.get("/health/mongodb")
@@ -2226,7 +2281,15 @@ async def upload_video(
     _validate_video_filename_and_extension(original_filename)
     file_extension = os.path.splitext(original_filename)[1].lower()
     unique_filename = f"{uuid.uuid4()}{file_extension}"
-    file_path = _safe_resolve_upload_path(unique_filename)
+    use_gcs = is_gcs_enabled()
+    staged_temp_path: Optional[str] = None
+    if use_gcs:
+        tmp_fh = tempfile.NamedTemporaryFile(delete=False, suffix=file_extension)
+        staged_temp_path = tmp_fh.name
+        tmp_fh.close()
+        file_path = staged_temp_path
+    else:
+        file_path = _safe_resolve_upload_path(unique_filename)
 
     raw_ct = (file.content_type or "video/mp4").split(";")[0].strip().lower()
     safe_content_type = raw_ct if raw_ct in ALLOWED_VIDEO_CONTENT_TYPES else "video/mp4"
@@ -2234,6 +2297,8 @@ async def upload_video(
     hasher = hashlib.sha256()
     total_written = 0
     checked_magic = False
+    uploaded_gcs_key: Optional[str] = None
+    gcs_bucket = get_gcs_bucket() if use_gcs else ""
     try:
         with open(file_path, "wb") as f:
             while True:
@@ -2254,6 +2319,23 @@ async def upload_video(
                 await asyncio.to_thread(f.write, chunk)
 
         checksum = hasher.hexdigest()
+        storage_provider = "local"
+        if use_gcs:
+            uploaded_gcs_key = build_gcs_object_key(unique_filename)
+            try:
+                await upload_local_file_to_gcs(
+                    local_file_path=file_path,
+                    object_key=uploaded_gcs_key,
+                    content_type=safe_content_type,
+                    bucket_name=gcs_bucket,
+                )
+            except StorageConfigurationError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            except Exception as exc:
+                logger.exception("Failed uploading video to GCS object %s", uploaded_gcs_key)
+                raise HTTPException(status_code=502, detail="Failed to store uploaded video in Google Cloud Storage.") from exc
+            storage_provider = "gcs"
+
         video_repo = VideoRepository(mongo_db)
         vdoc = await video_repo.create_video(
             title=title,
@@ -2267,25 +2349,179 @@ async def upload_video(
             owner_user_id=user["mongoId"],
             visibility="private",
             media_category="video",
+            storage_provider=storage_provider,
+            gcs_bucket=gcs_bucket or None,
+            gcs_object_key=uploaded_gcs_key,
         )
         base_url = str(request.base_url).rstrip("/")
         download_url = f"{base_url}/api/videos/{vdoc['_id']}/stream"
         updated_doc = await video_repo.update_download_url(vdoc["_id"], download_url)
         return VideoRepository.serialize_video(updated_doc or vdoc)
-    except HTTPException:
-        try:
-            if os.path.exists(file_path):
-                os.remove(file_path)
-        except Exception:
-            pass
-        raise
     except Exception:
+        if uploaded_gcs_key and gcs_bucket:
+            try:
+                await delete_gcs_object(object_key=uploaded_gcs_key, bucket_name=gcs_bucket)
+            except Exception:
+                pass
         try:
-            if os.path.exists(file_path):
+            if not use_gcs and os.path.exists(file_path):
                 os.remove(file_path)
         except Exception:
             pass
         raise
+    finally:
+        if staged_temp_path and os.path.exists(staged_temp_path):
+            try:
+                os.remove(staged_temp_path)
+            except Exception:
+                pass
+
+
+@app.post("/api/videos/upload-url")
+async def request_signed_video_upload_url(
+    req: SignedVideoUploadInitRequest,
+    user: dict = Depends(require_admin),
+):
+    if not is_gcs_enabled():
+        raise HTTPException(
+            status_code=501,
+            detail="Google Cloud Storage (GCS_BUCKET) is not configured. Use POST /api/videos/upload for direct local storage.",
+        )
+
+    original_filename = os.path.basename((req.fileName or "").strip())
+    _validate_video_filename_and_extension(original_filename)
+    if req.fileSize is not None:
+        if req.fileSize <= 0:
+            raise HTTPException(status_code=400, detail="Video file size must be greater than zero.")
+        if req.fileSize > MAX_VIDEO_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Requested upload size exceeds the maximum allowed limit.")
+
+    file_extension = os.path.splitext(original_filename)[1].lower()
+    unique_filename = f"{uuid.uuid4()}{file_extension}"
+    object_key = build_gcs_object_key(unique_filename)
+    raw_ct = (req.contentType or "video/mp4").split(";")[0].strip().lower()
+    safe_content_type = raw_ct if raw_ct in ALLOWED_VIDEO_CONTENT_TYPES else "video/mp4"
+    expires_in = get_gcs_signed_url_expiration_seconds()
+    gcs_bucket = get_gcs_bucket()
+
+    try:
+        signed_url = await generate_gcs_signed_upload_url(
+            object_key=object_key,
+            content_type=safe_content_type,
+            bucket_name=gcs_bucket,
+            expiration_seconds=expires_in,
+        )
+    except StorageConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Failed generating GCS signed upload URL for %s", object_key)
+        raise HTTPException(status_code=502, detail="Failed to prepare Google Cloud Storage upload URL.") from exc
+
+    token_payload = {
+        "sub": user["mongoId"],
+        "username": user["username"],
+        "objectKey": object_key,
+        "bucket": gcs_bucket,
+        "uniqueFilename": unique_filename,
+        "contentType": safe_content_type,
+        "title": (req.title or os.path.splitext(original_filename)[0] or "Uploaded Video").strip()[:200],
+        "description": req.description,
+        "exp": int(time.time()) + expires_in + 60,
+    }
+    upload_token = sign_gcs_upload_token(token_payload, SECRET_KEY)
+    return {
+        "uploadMode": "gcs_signed_url",
+        "uploadUrl": signed_url,
+        "method": "PUT",
+        "requiredHeaders": {"Content-Type": safe_content_type},
+        "uploadToken": upload_token,
+        "objectKey": object_key,
+        "expiresInSeconds": expires_in,
+    }
+
+
+@app.post("/api/videos/upload-complete")
+async def complete_signed_video_upload(
+    req: SignedVideoUploadCompleteRequest,
+    request: Request,
+    user: dict = Depends(require_admin),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB video database is unavailable")
+
+    try:
+        claims = verify_gcs_upload_token(req.uploadToken, SECRET_KEY)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if claims.get("sub") != user["mongoId"]:
+        raise HTTPException(status_code=403, detail="Upload token belongs to a different user.")
+
+    bucket_name = str(claims.get("bucket") or get_gcs_bucket()).strip()
+    object_key = str(claims.get("objectKey") or "").strip()
+    unique_filename = str(claims.get("uniqueFilename") or "").strip()
+    safe_content_type = str(claims.get("contentType") or "video/mp4")
+    if not bucket_name or not object_key or not unique_filename:
+        raise HTTPException(status_code=400, detail="Malformed upload reservation claims.")
+
+    try:
+        obj_meta = await inspect_gcs_object(object_key=object_key, bucket_name=bucket_name)
+    except StorageObjectNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Uploaded object was not found in Google Cloud Storage.") from exc
+    except StorageConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Failed inspecting GCS object %s", object_key)
+        raise HTTPException(status_code=502, detail="Failed to verify uploaded video in Google Cloud Storage.") from exc
+
+    file_size = int(obj_meta.get("size") or 0)
+    header_bytes = obj_meta.get("headerBytes") or b""
+    if file_size <= 0:
+        try:
+            await delete_gcs_object(object_key=object_key, bucket_name=bucket_name)
+        except Exception:
+            pass
+        raise HTTPException(status_code=400, detail="Uploaded file cannot be empty.")
+    if file_size > MAX_VIDEO_UPLOAD_BYTES:
+        try:
+            await delete_gcs_object(object_key=object_key, bucket_name=bucket_name)
+        except Exception:
+            pass
+        raise HTTPException(status_code=413, detail="Uploaded file exceeds the maximum allowed size.")
+    if has_disallowed_non_video_signature(header_bytes[:1024]):
+        try:
+            await delete_gcs_object(object_key=object_key, bucket_name=bucket_name)
+        except Exception:
+            pass
+        raise HTTPException(status_code=400, detail="File content does not match a supported video format.")
+
+    final_title = (req.title or claims.get("title") or "Uploaded Video").strip()[:200]
+    final_desc = req.description if req.description is not None else claims.get("description")
+    final_duration = _parse_finite_float(req.duration, default=180.0, min_val=0.0, strict=False)
+    checksum = (req.checksum or obj_meta.get("md5Hash") or "").strip() or None
+
+    video_repo = VideoRepository(mongo_db)
+    vdoc = await video_repo.create_video(
+        title=final_title,
+        description=final_desc,
+        source="upload",
+        local_path=unique_filename,
+        file_size=file_size,
+        duration=final_duration or 180.0,
+        checksum=checksum,
+        content_type=safe_content_type,
+        owner_user_id=user["mongoId"],
+        visibility="private",
+        media_category="video",
+        storage_provider="gcs",
+        gcs_bucket=bucket_name,
+        gcs_object_key=object_key,
+    )
+    base_url = str(request.base_url).rstrip("/")
+    download_url = f"{base_url}/api/videos/{vdoc['_id']}/stream"
+    updated_doc = await video_repo.update_download_url(vdoc["_id"], download_url)
+    return VideoRepository.serialize_video(updated_doc or vdoc)
 
 
 @app.post("/api/videos/local-metadata")
@@ -2378,6 +2614,16 @@ async def delete_video(video_id: str, user: dict = Depends(require_admin)):
     if not vdoc:
         raise HTTPException(status_code=404, detail="Video not found")
 
+    gcs_object_key = vdoc.get("gcsObjectKey")
+    if gcs_object_key:
+        try:
+            await delete_gcs_object(
+                object_key=gcs_object_key,
+                bucket_name=vdoc.get("gcsBucket") or get_gcs_bucket(),
+            )
+        except Exception as exc:
+            logger.warning("Failed deleting GCS object %s: %s", gcs_object_key, exc)
+
     local_path = vdoc.get("localPath")
     if local_path:
         try:
@@ -2387,6 +2633,54 @@ async def delete_video(video_id: str, user: dict = Depends(require_admin)):
         except Exception:
             pass
     return "Video deleted successfully"
+
+
+def _stream_range_response(
+    *,
+    file_size: int,
+    range_header: Optional[str],
+    content_type: str,
+    chunk_factory,
+):
+    """Serve full (200) or HTTP byte-range (206/416) video responses uniformly."""
+    if not range_header:
+        return StreamingResponse(
+            chunk_factory(0, None),
+            status_code=200,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(file_size),
+                "Content-Type": content_type,
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    try:
+        parsed_range = parse_and_validate_http_range(range_header, file_size)
+        if parsed_range is None or file_size <= 0:
+            raise DriveValidationError("Empty or invalid Range.")
+        start, end = parsed_range
+    except (DriveValidationError, ValueError):
+        return JSONResponse(
+            status_code=416,
+            content={"message": "Requested byte range not satisfiable."},
+            headers={
+                "Content-Range": f"bytes */{file_size}",
+                "Accept-Ranges": "bytes",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    chunk_size = end - start + 1
+    return StreamingResponse(
+        chunk_factory(start, end),
+        status_code=206,
+        headers={
+            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(chunk_size),
+            "Content-Type": content_type,
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @app.get("/api/videos/{video_id}/stream")
@@ -2414,78 +2708,68 @@ async def stream_video(video_id: str, request: Request, user: dict = Depends(get
             raise HTTPException(status_code=415, detail="This file is not a supported video format for room playback.")
         return await stream_drive_video(drive_file_id, request, user=user)
 
-    if not local_path:
-        raise HTTPException(status_code=404, detail="Video file not found")
-    file_path = _safe_resolve_upload_path(local_path)
     if not is_playable_video_doc(vdoc):
         raise HTTPException(status_code=415, detail="This file is not a supported video format for room playback.")
-    if not os.path.isfile(file_path):
-        raise HTTPException(status_code=404, detail="Video file not found")
 
     raw_ct = (content_type or "video/mp4").split(";")[0].strip().lower()
     safe_ct = raw_ct if raw_ct in ALLOWED_VIDEO_CONTENT_TYPES else "video/mp4"
     range_header = request.headers.get("range")
+
+    gcs_object_key = vdoc.get("gcsObjectKey")
+    if gcs_object_key:
+        gcs_bucket = str(vdoc.get("gcsBucket") or get_gcs_bucket()).strip()
+        try:
+            blob_meta = await get_gcs_blob_metadata(object_key=gcs_object_key, bucket_name=gcs_bucket)
+        except StorageObjectNotFoundError:
+            raise HTTPException(status_code=404, detail="Video file not found")
+        except StorageConfigurationError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Failed fetching GCS stream metadata for %s", gcs_object_key)
+            raise HTTPException(status_code=502, detail="Failed to stream video from Google Cloud Storage.") from exc
+
+        file_size = int(blob_meta.get("size") or 0)
+        return _stream_range_response(
+            file_size=file_size,
+            range_header=range_header,
+            content_type=safe_ct,
+            chunk_factory=lambda start, end: iter_gcs_range_chunks(
+                object_key=gcs_object_key,
+                bucket_name=gcs_bucket,
+                start=start,
+                end=end,
+            ),
+        )
+
+    if not local_path:
+        raise HTTPException(status_code=404, detail="Video file not found")
+    file_path = _safe_resolve_upload_path(local_path)
+    if not os.path.isfile(file_path):
+        raise HTTPException(status_code=404, detail="Video file not found")
+
     file_size = os.path.getsize(file_path)
 
-    if not range_header:
-        def full_file_iterator():
-            with open(file_path, "rb") as f:
-                while True:
-                    chunk = f.read(65536)
-                    if not chunk:
-                        break
-                    yield chunk
-
-        return StreamingResponse(
-            full_file_iterator(),
-            status_code=200,
-            headers={
-                "Accept-Ranges": "bytes",
-                "Content-Length": str(file_size),
-                "Content-Type": safe_ct,
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
-
-    try:
-        parsed_range = parse_and_validate_http_range(range_header, file_size)
-        if parsed_range is None or file_size <= 0:
-            raise DriveValidationError("Empty or invalid Range.")
-        start, end = parsed_range
-    except (DriveValidationError, ValueError):
-        return JSONResponse(
-            status_code=416,
-            content={"message": "Requested byte range not satisfiable."},
-            headers={
-                "Content-Range": f"bytes */{file_size}",
-                "Accept-Ranges": "bytes",
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
-
-    chunk_size = end - start + 1
-
-    def file_iterator():
+    def _local_chunk_factory(start: int, end: Optional[int]):
+        remaining = (end - start + 1) if end is not None else None
         with open(file_path, "rb") as f:
-            f.seek(start)
-            remaining = chunk_size
-            while remaining > 0:
-                chunk = f.read(min(65536, remaining))
+            if start > 0:
+                f.seek(start)
+            while True:
+                to_read = 65536 if remaining is None else min(65536, remaining)
+                if to_read <= 0:
+                    break
+                chunk = f.read(to_read)
                 if not chunk:
                     break
                 yield chunk
-                remaining -= len(chunk)
+                if remaining is not None:
+                    remaining -= len(chunk)
 
-    return StreamingResponse(
-        file_iterator(),
-        status_code=206,
-        headers={
-            "Content-Range": f"bytes {start}-{end}/{file_size}",
-            "Accept-Ranges": "bytes",
-            "Content-Length": str(chunk_size),
-            "Content-Type": safe_ct,
-            "X-Content-Type-Options": "nosniff",
-        },
+    return _stream_range_response(
+        file_size=file_size,
+        range_header=range_header,
+        content_type=safe_ct,
+        chunk_factory=_local_chunk_factory,
     )
 
 # Room Management (MongoDB Stage 3B.1)
@@ -5265,6 +5549,19 @@ class StompRoomManager:
                         await conn.websocket.send_text(frame)
                     except Exception:
                         pass
+
+    async def close_all_connections(self, *, code: int = 1001, reason: str = "Server shutting down") -> None:
+        """Close all connected STOMP sockets cleanly on container SIGTERM shutdown."""
+        conns = list(self.connections.items())
+        self.connections.clear()
+        self.room_members.clear()
+        self.peak_users.clear()
+        self.latencies.clear()
+        for ws, _conn in conns:
+            try:
+                await ws.close(code=code, reason=reason)
+            except Exception:
+                pass
 
 
 async def _handle_stomp_member_departed(

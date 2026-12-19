@@ -80,11 +80,26 @@ def is_mongo_connected() -> bool:
     return bool(_mongo_connected and _mongo_db is not None)
 
 
+def _env_int(name: str, default: int, *, min_value: int = 0) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(min_value, int(raw))
+    except ValueError:
+        return default
+
+
 def _mongo_client_kwargs(uri: str) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
-        "serverSelectionTimeoutMS": 10000,
-        "connectTimeoutMS": 10000,
-        "socketTimeoutMS": 20000,
+        "serverSelectionTimeoutMS": _env_int("MONGODB_SERVER_SELECTION_TIMEOUT_MS", 10000, min_value=1000),
+        "connectTimeoutMS": _env_int("MONGODB_CONNECT_TIMEOUT_MS", 10000, min_value=1000),
+        "socketTimeoutMS": _env_int("MONGODB_SOCKET_TIMEOUT_MS", 20000, min_value=1000),
+        "maxPoolSize": _env_int("MONGODB_MAX_POOL_SIZE", 50, min_value=1),
+        "minPoolSize": _env_int("MONGODB_MIN_POOL_SIZE", 0, min_value=0),
+        "maxIdleTimeMS": _env_int("MONGODB_MAX_IDLE_TIME_MS", 60000, min_value=0),
+        "retryWrites": True,
+        "retryReads": True,
         "appname": "MovbeeBackend",
     }
     lower_uri = uri.lower()
@@ -239,9 +254,10 @@ def get_mongo_database() -> AsyncDatabase:
 
 async def check_mongo_health() -> dict[str, Any]:
     """Execute a live MongoDB ping and return non-sensitive health metadata."""
+    global _mongo_connected, _mongo_last_error
     uri, db_name = get_mongo_settings()
     configured = bool(uri)
-    if configured and (_mongo_client is None or _mongo_db is None):
+    if configured and not is_mongo_connected():
         await ensure_mongo_connected()
     if not configured or _mongo_client is None or _mongo_db is None:
         return {
@@ -259,6 +275,9 @@ async def check_mongo_health() -> dict[str, Any]:
         ping_res = await _mongo_client.admin.command("ping")
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         ping_ok = ping_res.get("ok") == 1
+        _mongo_connected = bool(ping_ok)
+        if ping_ok:
+            _mongo_last_error = None
         return {
             "status": "ok" if ping_ok else "unavailable",
             "configured": True,
@@ -269,6 +288,8 @@ async def check_mongo_health() -> dict[str, Any]:
             "error": None if ping_ok else "MongoDB ping returned non-ok status",
         }
     except Exception as exc:
+        _mongo_connected = False
+        _mongo_last_error = redact_mongo_secrets(str(exc))
         return {
             "status": "unavailable",
             "configured": True,
@@ -276,5 +297,5 @@ async def check_mongo_health() -> dict[str, Any]:
             "database": db_name,
             "pingOk": False,
             "latencyMs": round((time.perf_counter() - t0) * 1000.0, 2),
-            "error": redact_mongo_secrets(str(exc)),
+            "error": _mongo_last_error,
         }
