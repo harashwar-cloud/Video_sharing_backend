@@ -63,6 +63,7 @@ def test_on_demand_bridge_lifecycle_backoff_idle_pause_and_shutdown(monkeypatch)
     from fastapi import HTTPException
     from app.browser_control import BrowserControlPlane, BrowserWSClient
 
+    monkeypatch.delenv("VERCEL", raising=False)
     monkeypatch.setenv("BROWSER_BRIDGE_MODE", "on_demand")
     monkeypatch.setenv("BROWSER_BRIDGE_IDLE_TIMEOUT_SECONDS", "0.05")
     monkeypatch.setenv("BROWSER_WORKER_SECRET", "unit-secret")
@@ -93,7 +94,10 @@ def test_on_demand_bridge_lifecycle_backoff_idle_pause_and_shutdown(monkeypatch)
         # Idle cooldown pauses bridge cleanly when 0 active browser clients remain
         plane._last_demand_at -= 1.0
         plane._schedule_idle_shutdown_if_empty()
-        await asyncio.sleep(0.15)
+        for _ in range(60):
+            if not plane.is_bridge_running():
+                break
+            await asyncio.sleep(0.05)
         assert plane.is_bridge_running() is False
         assert plane._shutting_down is False
 
@@ -342,6 +346,7 @@ async def test_all_four_websockets_and_on_demand_bridge_wakeup(sec_env, monkeypa
         return {"ok": True}
 
     monkeypatch.setattr(main_mod.browser_control_plane, "call_worker", fake_call_worker)
+    monkeypatch.delenv("VERCEL", raising=False)
     monkeypatch.setenv("BROWSER_BRIDGE_MODE", "on_demand")
     monkeypatch.setenv("BROWSER_WORKER_SECRET", "unit-test-secret")
 

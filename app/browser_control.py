@@ -684,6 +684,18 @@ class BrowserControlPlane:
 
         self._idle_shutdown_task = loop.create_task(_idle_watchdog())
 
+    async def _cancel_bridge_tasks(self, running_loop: asyncio.AbstractEventLoop) -> None:
+        to_await = []
+        for attr in ("_worker_task", "_worker_video_task", "_worker_audio_task"):
+            task = getattr(self, attr)
+            if task is not None:
+                task.cancel()
+                if task.get_loop() is running_loop:
+                    to_await.append(task)
+                setattr(self, attr, None)
+        if to_await:
+            await asyncio.gather(*to_await, return_exceptions=True)
+
     async def _pause_idle_bridge(self) -> None:
         """Pause worker bridge tasks during idle periods so request-based CPU can throttle cleanly."""
         running_loop = asyncio.get_running_loop()
@@ -691,16 +703,7 @@ class BrowserControlPlane:
             if self._shutting_down or self.has_active_browser_clients():
                 return
             self._stop_event.set()
-            for attr in ("_worker_task", "_worker_video_task", "_worker_audio_task"):
-                task = getattr(self, attr)
-                if task is not None:
-                    task.cancel()
-                    if task.get_loop() is running_loop:
-                        try:
-                            await task
-                        except asyncio.CancelledError:
-                            pass
-                    setattr(self, attr, None)
+            await self._cancel_bridge_tasks(running_loop)
             self.worker_events_connected = False
             self.worker_video_connected = False
             self.worker_audio_connected = False
@@ -742,16 +745,7 @@ class BrowserControlPlane:
                     await idle_task
                 except asyncio.CancelledError:
                     pass
-        for attr in ("_worker_task", "_worker_video_task", "_worker_audio_task"):
-            task = getattr(self, attr)
-            if task is not None:
-                task.cancel()
-                if task.get_loop() is running_loop:
-                    try:
-                        await task
-                    except asyncio.CancelledError:
-                        pass
-                setattr(self, attr, None)
+        await self._cancel_bridge_tasks(running_loop)
         self.worker_events_connected = False
         self.worker_video_connected = False
         self.worker_audio_connected = False

@@ -142,6 +142,10 @@ def _is_vercel_runtime() -> bool:
     return os.getenv("VERCEL", "").strip() == "1"
 
 
+def _is_render_runtime() -> bool:
+    return os.getenv("RENDER", "").strip().lower() == "true"
+
+
 def _platform_tmp_subdir(name: str) -> str:
     base_tmp = "/tmp" if os.name != "nt" else tempfile.gettempdir()
     return os.path.join(base_tmp, name)
@@ -248,10 +252,10 @@ UPLOAD_DIR = os.path.abspath(
 )
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-# Disposable Drive cache directory (uses /tmp/movbee_cache on Vercel or Cloud Run)
+# Disposable Drive cache directory (uses /tmp/movbee_cache on Vercel, Cloud Run, or Render)
 _default_cache_dir = (
     _platform_tmp_subdir("movbee_cache")
-    if (_is_vercel_runtime() or os.getenv("K_SERVICE", "").strip())
+    if (_is_vercel_runtime() or _is_render_runtime() or os.getenv("K_SERVICE", "").strip())
     else os.path.join(os.path.dirname(__file__), "cache")
 )
 CACHE_DIR = os.path.abspath(os.getenv("CACHE_DIR") or _default_cache_dir)
@@ -1359,16 +1363,24 @@ async def get_active_members_async(room_code: str) -> set[str]:
 # REST Endpoints
 @app.get("/health")
 async def health_check():
-    runtime = (
-        "vercel"
-        if _is_vercel_runtime()
-        else ("cloud_run" if os.getenv("K_SERVICE", "").strip() else "standard")
+    if _is_vercel_runtime():
+        runtime = "vercel"
+    elif os.getenv("K_SERVICE", "").strip():
+        runtime = "cloud_run"
+    elif _is_render_runtime():
+        runtime = "render"
+    else:
+        runtime = "standard"
+    ephemeral_fs = bool(
+        _is_vercel_runtime()
+        or os.getenv("K_SERVICE", "").strip()
+        or (_is_render_runtime() and not os.getenv("UPLOAD_DIR", "").strip())
     )
     return {
         "status": "ok",
         "service": "movbee-backend",
         "runtime": runtime,
-        "ephemeralFilesystem": _is_vercel_runtime() or bool(os.getenv("K_SERVICE", "").strip()),
+        "ephemeralFilesystem": ephemeral_fs,
         "bridge": browser_control_plane.get_bridge_health(),
         "storage": get_storage_health_summary(),
     }

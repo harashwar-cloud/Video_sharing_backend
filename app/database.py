@@ -34,6 +34,10 @@ def is_vercel_runtime() -> bool:
     return os.getenv("VERCEL", "").strip() == "1"
 
 
+def is_render_runtime() -> bool:
+    return os.getenv("RENDER", "").strip().lower() == "true"
+
+
 def _default_sqlite_database_url() -> str:
     if is_vercel_runtime():
         tmp_root = "/tmp" if os.name != "nt" else tempfile.gettempdir().replace(os.sep, "/")
@@ -108,6 +112,8 @@ def _env_int(name: str, default: int, *, min_value: int = 0) -> int:
 
 def _mongo_client_kwargs(uri: str) -> dict[str, Any]:
     vercel = is_vercel_runtime()
+    render = is_render_runtime()
+    default_pool_size = 10 if vercel else (25 if render else 50)
     kwargs: dict[str, Any] = {
         "serverSelectionTimeoutMS": _env_int(
             "MONGODB_SERVER_SELECTION_TIMEOUT_MS", 5000 if vercel else 10000, min_value=1000
@@ -118,7 +124,7 @@ def _mongo_client_kwargs(uri: str) -> dict[str, Any]:
         "socketTimeoutMS": _env_int(
             "MONGODB_SOCKET_TIMEOUT_MS", 15000 if vercel else 20000, min_value=1000
         ),
-        "maxPoolSize": _env_int("MONGODB_MAX_POOL_SIZE", 10 if vercel else 50, min_value=1),
+        "maxPoolSize": _env_int("MONGODB_MAX_POOL_SIZE", default_pool_size, min_value=1),
         "minPoolSize": _env_int("MONGODB_MIN_POOL_SIZE", 0, min_value=0),
         "maxIdleTimeMS": _env_int(
             "MONGODB_MAX_IDLE_TIME_MS", 30000 if vercel else 60000, min_value=0

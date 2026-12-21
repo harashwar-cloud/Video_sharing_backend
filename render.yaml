@@ -1,0 +1,65 @@
+services:
+  - type: web
+    name: movbee-backend
+    runtime: python
+    plan: free
+    numInstances: 1
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-10000} --proxy-headers --forwarded-allow-ips=* --timeout-graceful-shutdown 15 --ws-ping-interval 25 --ws-ping-timeout 20
+    healthCheckPath: /health
+    maxShutdownDelaySeconds: 30
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: ENVIRONMENT
+        value: production
+      - key: TRUST_PROXY_HEADERS
+        value: "true"
+      - key: BROWSER_BRIDGE_MODE
+        value: on_demand
+      - key: BROWSER_BRIDGE_IDLE_TIMEOUT_SECONDS
+        value: "60"
+      - key: MONGODB_DATABASE
+        value: syncstream
+      - key: SMTP_FROM_NAME
+        value: Movbee Team
+      - key: JWT_SECRET
+        generateValue: true
+      - key: MONGODB_URI
+        sync: false
+      - key: FRONTEND_URL
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REDIRECT_URI
+        sync: false
+      - key: GOOGLE_TOKEN_ENCRYPTION_KEY
+        sync: false
+      - key: GOOGLE_DRIVE_API_KEY
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: EMAIL_WEBHOOK_URL
+        sync: false
+      - key: EMAIL_WEBHOOK_SECRET
+        sync: false
+      - key: SMTP_FROM_EMAIL
+        sync: false
+      - key: BROWSER_WORKER_URL
+        sync: false
+      - key: BROWSER_WORKER_SECRET
+        sync: false
+      - key: GCS_BUCKET
+        sync: false
+      - key: GCS_UPLOAD_PREFIX
+        value: videos
+      - key: GCS_SIGNED_URL_EXPIRATION_SECONDS
+        value: "900"
+      - key: DATABASE_URL
+        sync: false
