@@ -476,3 +476,51 @@ async def test_google_registration_account_type_viewer_admin_pending_and_link_pr
     )
     assert completed.status_code == 200
     assert completed.json()["role"] == "ROLE_USER"
+
+
+@pytest.mark.asyncio
+async def test_google_signin_blocks_unverified_local_account_with_verification_recovery(
+    google_auth_env, monkeypatch
+):
+    client, main_mod, mock_mongo_db = google_auth_env
+    repo = UserRepository(mock_mongo_db)
+
+    # Create an unverified local account holding the email
+    await repo.create_user(
+        username="unverified_local",
+        email="pending.google.link@example.com",
+        email_verified=False,
+        password_hash=main_mod.hash_password("LocalPass!99"),
+        role="ROLE_USER",
+        active=False,
+        auth_provider="local",
+    )
+
+    monkeypatch.setattr(
+        google_auth_service.google_id_token,
+        "verify_oauth2_token",
+        lambda cred, req, audience=None: {
+            "iss": "https://accounts.google.com",
+            "aud": audience,
+            "sub": "sub-unverified-local-link",
+            "email": "pending.google.link@example.com",
+            "email_verified": True,
+            "name": "Pending Local User",
+        },
+    )
+
+    # Google Sign-In MUST NOT auto-link or bypass email PIN verification
+    res = client.post("/api/auth/google", json={"credential": "tok-pending-link"})
+    assert res.status_code == 403
+    body = res.json()
+    assert body["code"] == "EMAIL_VERIFICATION_REQUIRED"
+    assert body["action"] == "VERIFY_EMAIL"
+    assert body["requiresVerification"] is True
+    assert body["email"] == "pending.google.link@example.com"
+    assert "token" not in body
+
+    stored = await repo.get_by_email("pending.google.link@example.com")
+    assert stored is not None
+    assert stored.get("googleSub") is None
+    assert stored.get("emailVerified") is False
+

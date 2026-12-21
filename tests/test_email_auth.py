@@ -448,3 +448,129 @@ def test_email_service_supports_https_providers_and_bounded_smtp_timeouts(monkey
     assert "app-secret-password" not in caplog.text
     assert "777888" not in caplog.text
 
+
+@pytest.mark.asyncio
+async def test_registration_distinguishes_pending_verified_google_and_cooldown_states(email_auth_env):
+    client, main_mod, mock_mongo_db, sent_emails = email_auth_env
+    repo = UserRepository(mock_mongo_db)
+
+    # 1. Existing verified local email -> structured SIGN_IN recovery (400, zero duplicates)
+    await repo.create_user(
+        username="verified_local",
+        email="verified.local@example.com",
+        email_verified=True,
+        password_hash=main_mod.hash_password("ValidPass!123"),
+        role="ROLE_USER",
+        active=True,
+        auth_provider="local",
+    )
+    res_local = client.post(
+        "/api/auth/register",
+        json={
+            "username": "new_handle_1",
+            "email": "VERIFIED.LOCAL@example.com",
+            "password": "AnotherValid!123",
+            "confirmPassword": "AnotherValid!123",
+        },
+    )
+    assert res_local.status_code == 400
+    body_local = res_local.json()
+    assert body_local["code"] == "EMAIL_ALREADY_REGISTERED"
+    assert body_local["action"] == "SIGN_IN"
+    assert body_local["email"] == "verified.local@example.com"
+
+    # 2. Existing verified Google email -> structured GOOGLE_SIGN_IN prompt (never tells user to verify email)
+    await repo.create_user(
+        username="verified_google",
+        email="verified.google@gmail.com",
+        email_verified=True,
+        password_hash=None,
+        role="ROLE_USER",
+        active=True,
+        auth_provider="google",
+        google_sub="sub-existing-google-1",
+    )
+    res_google = client.post(
+        "/api/auth/register",
+        json={
+            "username": "new_handle_2",
+            "email": "verified.google@gmail.com",
+            "password": "AnotherValid!123",
+            "confirmPassword": "AnotherValid!123",
+        },
+    )
+    assert res_google.status_code == 400
+    body_google = res_google.json()
+    assert body_google["code"] == "EMAIL_EXISTS_GOOGLE"
+    assert body_google["action"] == "GOOGLE_SIGN_IN"
+    assert body_google["authProvider"] == "google"
+
+    # 3. Unverified local account retried with a DIFFERENT username -> actionable VERIFY_EMAIL recovery without overwriting passwordHash
+    orig_hash = main_mod.hash_password("OriginalPass!1")
+    pending_doc = await repo.create_user(
+        username="pending_first",
+        email="pending.user@example.com",
+        email_verified=False,
+        password_hash=orig_hash,
+        role="ROLE_USER",
+        active=False,
+        auth_provider="local",
+    )
+    res_pending_diff_user = client.post(
+        "/api/auth/register",
+        json={
+            "username": "pending_second_try",
+            "email": "pending.user@example.com",
+            "password": "AttackerNewPass!9",
+            "confirmPassword": "AttackerNewPass!9",
+        },
+    )
+    assert res_pending_diff_user.status_code == 400
+    body_pending = res_pending_diff_user.json()
+    assert body_pending["code"] == "EMAIL_PENDING_VERIFICATION"
+    assert body_pending["action"] == "VERIFY_EMAIL"
+    assert body_pending["requiresVerification"] is True
+    assert body_pending["email"] == "pending.user@example.com"
+    # Password hash of existing unverified user MUST NOT be overwritten when username mismatches
+    reloaded = await repo.get_by_id(pending_doc["_id"])
+    assert reloaded is not None and reloaded["passwordHash"] == orig_hash
+
+    # Same email can resend PIN and verify cleanly
+    assert client.post("/api/auth/resend-verification", json={"email": "pending.user@example.com"}).status_code == 200
+    assert (
+        client.post(
+            "/api/auth/verify-email",
+            json={"email": "pending.user@example.com", "pin": sent_emails[-1]["pin"]},
+        ).status_code
+        == 200
+    )
+
+    # 4. Same-username pending retry hitting 60s cooldown returns 429 WITH requiresVerification + email
+    assert (
+        client.post(
+            "/api/auth/register",
+            json={
+                "username": "cool_user",
+                "email": "cool@example.com",
+                "password": "CoolPass!123",
+                "confirmPassword": "CoolPass!123",
+            },
+        ).status_code
+        == 200
+    )
+    cooldown_retry = client.post(
+        "/api/auth/register",
+        json={
+            "username": "cool_user",
+            "email": "cool@example.com",
+            "password": "CoolPass!123",
+            "confirmPassword": "CoolPass!123",
+        },
+    )
+    assert cooldown_retry.status_code == 429
+    cooldown_body = cooldown_retry.json()
+    assert cooldown_body["requiresVerification"] is True
+    assert cooldown_body["code"] == "VERIFICATION_COOLDOWN"
+    assert cooldown_body["email"] == "cool@example.com"
+
+

@@ -1392,6 +1392,57 @@ async def mongodb_health_check():
     status_code = 200 if health.get("pingOk") else 503
     return JSONResponse(status_code=status_code, content=health)
 
+def _build_existing_email_register_response(existing: dict[str, Any], norm_email: str) -> JSONResponse:
+    """Return an accurate, security-safe registration response for an existing email record."""
+    if existing.get("emailVerified") is False and (existing.get("authProvider") or "local") == "local":
+        return JSONResponse(
+            status_code=400,
+            content={
+                "code": "EMAIL_PENDING_VERIFICATION",
+                "action": "VERIFY_EMAIL",
+                "requiresVerification": True,
+                "email": norm_email,
+                "authProvider": "local",
+                "message": "This email already has an unverified registration. Verify your email with the 6-digit PIN or request a new code.",
+            },
+        )
+    if not bool(existing.get("active", True)):
+        return JSONResponse(
+            status_code=403,
+            content={
+                "code": "ACCOUNT_INACTIVE",
+                "action": "CONTACT_SUPPORT",
+                "authProvider": existing.get("authProvider") or "local",
+                "message": "This account is inactive. Please contact an Admin or Support.",
+            },
+        )
+    is_google_only = (
+        (existing.get("authProvider") or "local") == "google"
+        or (bool(existing.get("googleSub")) and not existing.get("passwordHash"))
+    )
+    if is_google_only:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "code": "EMAIL_EXISTS_GOOGLE",
+                "action": "GOOGLE_SIGN_IN",
+                "authProvider": "google",
+                "email": norm_email,
+                "message": "An account with this email already uses Google Sign-In. Please continue with Google to sign in.",
+            },
+        )
+    return JSONResponse(
+        status_code=400,
+        content={
+            "code": "EMAIL_ALREADY_REGISTERED",
+            "action": "SIGN_IN",
+            "authProvider": existing.get("authProvider") or "local",
+            "email": norm_email,
+            "message": "An account with this email is already registered. Please sign in.",
+        },
+    )
+
+
 @app.post("/api/auth/register")
 async def register(req: RegisterRequest, request: Request):
     try:
@@ -1430,10 +1481,7 @@ async def register(req: RegisterRequest, request: Request):
         if by_username is not None:
             return JSONResponse(status_code=400, content={"message": "Username is already taken!"})
         if by_email is not None:
-            return JSONResponse(
-                status_code=400,
-                content={"message": "Unable to complete registration with that email address. Please sign in or verify your email."},
-            )
+            return _build_existing_email_register_response(by_email, norm_email)
 
     try:
         await ver_repo.check_send_allowed(
@@ -1442,10 +1490,19 @@ async def register(req: RegisterRequest, request: Request):
             enforce_cooldown=True,
         )
     except VerificationRateLimitError as exc:
+        cooldown_payload: dict[str, Any] = {
+            "message": str(exc),
+            "retryAfter": exc.retry_after_seconds,
+        }
+        if pending_same_user:
+            cooldown_payload["code"] = "VERIFICATION_COOLDOWN"
+            cooldown_payload["action"] = "VERIFY_EMAIL"
+            cooldown_payload["requiresVerification"] = True
+            cooldown_payload["email"] = norm_email
         return JSONResponse(
             status_code=429,
             headers={"Retry-After": str(exc.retry_after_seconds)},
-            content={"message": str(exc), "retryAfter": exc.retry_after_seconds},
+            content=cooldown_payload,
         )
 
     hashed = await hash_password_async(req.password)
@@ -1473,6 +1530,11 @@ async def register(req: RegisterRequest, request: Request):
                 requested_account_type=requested_type,
             )
     except DuplicateResourceError:
+        race_email = await repo.get_by_email(norm_email)
+        if race_email is not None:
+            return _build_existing_email_register_response(race_email, norm_email)
+        if await repo.get_by_username(clean_username) is not None:
+            return JSONResponse(status_code=400, content={"message": "Username is already taken!"})
         return JSONResponse(status_code=400, content={"message": "Username or email is already registered."})
 
     ver_doc, pin = await ver_repo.create_verification(
@@ -1493,7 +1555,13 @@ async def register(req: RegisterRequest, request: Request):
         await ver_repo.mark_delivery_failed(ver_doc["_id"])
         return JSONResponse(
             status_code=503,
-            content={"message": str(exc) or "Failed to send verification code right now. Please try again."},
+            content={
+                "code": "VERIFICATION_EMAIL_FAILED",
+                "action": "VERIFY_EMAIL",
+                "requiresVerification": True,
+                "email": norm_email,
+                "message": str(exc) or "Failed to send verification code right now. Please try again.",
+            },
         )
 
     await ver_repo.mark_delivered(ver_doc["_id"])
@@ -1812,9 +1880,16 @@ async def google_sign_in(req: GoogleAuthRequest):
         if existing_sub and existing_sub != identity.sub:
             raise HTTPException(status_code=409, detail="This email is already linked to another Google account.")
         if by_email.get("emailVerified") is False:
-            raise HTTPException(
+            return JSONResponse(
                 status_code=403,
-                detail="Please verify your email address before linking Google Sign-In.",
+                content={
+                    "code": "EMAIL_VERIFICATION_REQUIRED",
+                    "action": "VERIFY_EMAIL",
+                    "requiresVerification": True,
+                    "email": identity.email,
+                    "detail": "Please verify your email address before linking Google Sign-In.",
+                    "message": "Your pending email registration is not verified yet. Verify your email with the 6-digit PIN before connecting Google Sign-In.",
+                },
             )
         if not bool(by_email.get("active", True)):
             raise HTTPException(status_code=401, detail="Your account is inactive. Please contact an Admin.")
