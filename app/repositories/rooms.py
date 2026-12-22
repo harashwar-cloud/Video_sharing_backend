@@ -40,14 +40,30 @@ class RoomRepository:
             return {
                 "roomCode": room_code,
                 "playing": False,
+                "isPlaying": False,
                 "currentTime": 0.0,
+                "currentPosition": 0.0,
+                "playbackRate": 1.0,
+                "playbackRevision": 0,
+                "operationId": None,
+                "scheduledStartAt": None,
+                "mediaId": None,
                 "lastUpdatedById": None,
                 "lastUpdatedAt": None,
             }
+        pos = float(playback_state.get("currentTime") or 0.0)
+        is_playing = bool(playback_state.get("playing", False))
         return {
             "roomCode": room_code,
-            "playing": bool(playback_state.get("playing", False)),
-            "currentTime": float(playback_state.get("currentTime") or 0.0),
+            "playing": is_playing,
+            "isPlaying": is_playing,
+            "currentTime": pos,
+            "currentPosition": pos,
+            "playbackRate": float(playback_state.get("playbackRate") or 1.0),
+            "playbackRevision": int(playback_state.get("playbackRevision") or 0),
+            "operationId": playback_state.get("operationId"),
+            "scheduledStartAt": playback_state.get("scheduledStartAt"),
+            "mediaId": serialize_id(playback_state.get("mediaId")) if playback_state.get("mediaId") is not None else None,
             "lastUpdatedById": serialize_id(playback_state.get("lastUpdatedById")),
             "lastUpdatedAt": format_iso_utc(playback_state.get("lastUpdatedAt")),
         }
@@ -175,6 +191,11 @@ class RoomRepository:
             "playbackState": {
                 "playing": False,
                 "currentTime": 0.0,
+                "playbackRate": 1.0,
+                "playbackRevision": 0,
+                "operationId": None,
+                "scheduledStartAt": None,
+                "mediaId": serialize_id(video_oid) if video_oid is not None else (str(legacy_video_val) if legacy_video_val is not None else None),
                 "lastUpdatedById": creator_oid,
                 "lastUpdatedAt": now,
             },
@@ -282,9 +303,18 @@ class RoomRepository:
                     "currentPublicLibraryItemId": None,
                     "playbackState.playing": False,
                     "playbackState.currentTime": 0.0,
+                    "playbackState.playbackRate": 1.0,
+                    "playbackState.operationId": None,
+                    "playbackState.scheduledStartAt": None,
+                    "playbackState.mediaId": (
+                        serialize_id(vid_oid)
+                        if vid_oid is not None
+                        else (str(legacy_video_val) if legacy_video_val is not None else None)
+                    ),
                     "playbackState.lastUpdatedById": user_oid,
                     "playbackState.lastUpdatedAt": now,
-                }
+                },
+                "$inc": {"playbackState.playbackRevision": 1},
             },
             return_document=ReturnDocument.AFTER,
         )
@@ -309,9 +339,14 @@ class RoomRepository:
                     "currentPublicLibraryItemId": item_oid,
                     "playbackState.playing": False,
                     "playbackState.currentTime": 0.0,
+                    "playbackState.playbackRate": 1.0,
+                    "playbackState.operationId": None,
+                    "playbackState.scheduledStartAt": None,
+                    "playbackState.mediaId": serialize_id(item_oid),
                     "playbackState.lastUpdatedById": user_oid,
                     "playbackState.lastUpdatedAt": now,
-                }
+                },
+                "$inc": {"playbackState.playbackRevision": 1},
             },
             return_document=ReturnDocument.AFTER,
         )
@@ -323,6 +358,11 @@ class RoomRepository:
         action_type: str,
         current_time: float,
         updated_by_id: str | ObjectId | None,
+        playback_rate: float | None = None,
+        operation_id: str | None = None,
+        scheduled_start_at: int | None = None,
+        force_playing: bool | None = None,
+        media_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Atomically update embedded playbackState preserving existing playing flag on SEEK/BUFFERING."""
         user_oid = parse_optional_object_id(updated_by_id, "updated_by_id")
@@ -331,14 +371,30 @@ class RoomRepository:
             "playbackState.lastUpdatedById": user_oid,
             "playbackState.lastUpdatedAt": utc_now(),
         }
-        if action_type == "PLAY":
+        if playback_rate is not None:
+            update_fields["playbackState.playbackRate"] = max(0.25, min(4.0, float(playback_rate)))
+        if operation_id is not None:
+            update_fields["playbackState.operationId"] = str(operation_id)[:80]
+        if scheduled_start_at is not None:
+            update_fields["playbackState.scheduledStartAt"] = int(scheduled_start_at)
+        elif action_type in {"PLAY", "PAUSE", "SEEK", "VIDEO_ENDED"}:
+            update_fields["playbackState.scheduledStartAt"] = None
+        if media_id is not None:
+            update_fields["playbackState.mediaId"] = str(media_id)[:120]
+
+        if force_playing is not None:
+            update_fields["playbackState.playing"] = bool(force_playing)
+        elif action_type in {"PLAY", "SEEK_RESUME"}:
             update_fields["playbackState.playing"] = True
         elif action_type in {"PAUSE", "VIDEO_ENDED", "CHANGE_VIDEO", "VIDEO_SELECTED"}:
             update_fields["playbackState.playing"] = False
 
         return await self.collection.find_one_and_update(
             {"code": code},
-            {"$set": update_fields},
+            {
+                "$set": update_fields,
+                "$inc": {"playbackState.playbackRevision": 1},
+            },
             return_document=ReturnDocument.AFTER,
         )
 

@@ -88,6 +88,7 @@ from .routes.otp import (
     execute_otp_verify,
 )
 from .routes.public_library import build_public_library_router
+from .services.playback_metrics import playback_metrics
 from .services.public_drive_service import sign_public_stream_grant
 from .services.email_service import (
     EmailConfigurationError,
@@ -750,12 +751,146 @@ locations_db = room_locations_db  # Compatibility alias for existing test cleanu
 drive_cache_db: Dict[str, dict] = {}
 _cache_lock = threading.Lock()
 viewer_ready_db: Dict[str, Dict[str, float]] = {}
-room_playback_runtime: Dict[str, dict] = {}  # room_code -> {playbackRate, provider, fileId, sessionId, updatedAtMs, syncSeq}
+room_playback_runtime: Dict[str, dict] = {}  # room_code -> {playbackRate, provider, fileId, sessionId, updatedAtMs, syncSeq, operationId, scheduledStartAt}
 _sync_seq_counters: Dict[str, int] = {}
+_room_seek_barriers: Dict[str, dict] = {}
+# Fast short-TTL caches keyed by id(mongo_db) to eliminate repeated DB queries on HTTP Range seeks
+_playback_session_auth_cache: Dict[tuple[int, str], tuple[dict, float]] = {}
+_room_member_auth_cache: Dict[tuple[int, str, str], float] = {}
+_stream_drive_cred_cache: Dict[tuple[int, str], tuple[Optional[str], Optional[str], str, float]] = {}
+
+COORDINATED_SEEK_BARRIER_MS = 1200
+COORDINATED_RESUME_LEAD_MS = 160
 
 
-def _next_sync_seq(room_code: str) -> int:
-    next_val = int(_sync_seq_counters.get(room_code, 0)) + 1
+def _invalidate_playback_session_cache(
+    *,
+    session_id: Optional[str] = None,
+    room_code: Optional[str] = None,
+    username: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> None:
+    if session_id:
+        for k in [k for k in _playback_session_auth_cache if k[1] == session_id]:
+            _playback_session_auth_cache.pop(k, None)
+    if room_code:
+        for k, (sdoc, _exp) in list(_playback_session_auth_cache.items()):
+            if sdoc.get("roomCode") == room_code:
+                _playback_session_auth_cache.pop(k, None)
+        for k in [k for k in _room_member_auth_cache if k[1] == room_code and (username is None or k[2] == username)]:
+            _room_member_auth_cache.pop(k, None)
+    if user_id:
+        uid_str = str(user_id)
+        for k in [k for k in _stream_drive_cred_cache if k[1] == uid_str]:
+            _stream_drive_cred_cache.pop(k, None)
+        for k, (sdoc, _exp) in list(_playback_session_auth_cache.items()):
+            if str(sdoc.get("ownerUserId") or "") == uid_str:
+                _playback_session_auth_cache.pop(k, None)
+
+
+def _cancel_room_seek_barrier(room_code: str) -> dict[str, Any] | None:
+    barrier = _room_seek_barriers.pop(room_code, None)
+    if barrier:
+        task = barrier.get("timerTask")
+        if task is not None and not task.done():
+            task.cancel()
+    return barrier
+
+
+async def _complete_coordinated_seek_barrier(room_code: str, barrier: dict, *, reason: str) -> None:
+    """Finish a coordinated seek barrier and broadcast synchronized scheduled resume timestamp."""
+    if _room_seek_barriers.get(room_code) is not barrier:
+        return
+    _room_seek_barriers.pop(room_code, None)
+    timer_task = barrier.get("timerTask")
+    current_task = asyncio.current_task()
+    if timer_task is not None and timer_task is not current_task and not timer_task.done():
+        timer_task.cancel()
+
+    now_ms = int(time.time() * 1000)
+    elapsed_ms = max(0.0, float(now_ms - int(barrier.get("startedAtMs") or now_ms)))
+    playback_metrics.record_seek_barrier(
+        room_code,
+        completed=(reason == "ALL_READY"),
+        timed_out=(reason != "ALL_READY"),
+        duration_ms=elapsed_ms,
+    )
+
+    scheduled_start_ms = now_ms + COORDINATED_RESUME_LEAD_MS
+    target_time = float(barrier.get("targetTime") or 0.0)
+    pb_rate = float(barrier.get("playbackRate") or 1.0)
+    op_id = barrier.get("operationId")
+    controller_username = barrier.get("controllerUsername") or ""
+    controller_user_id = barrier.get("controllerUserId")
+
+    mongo_db = get_mongo_database()
+    if mongo_db is not None:
+        try:
+            await RoomRepository(mongo_db).update_playback_state(
+                room_code,
+                action_type="SEEK_RESUME",
+                current_time=target_time,
+                updated_by_id=controller_user_id,
+                playback_rate=pb_rate,
+                operation_id=op_id,
+                scheduled_start_at=scheduled_start_ms,
+                force_playing=True,
+                media_id=barrier.get("mediaId"),
+            )
+        except Exception:
+            pass
+
+    existing_rt = room_playback_runtime.get(room_code, {})
+    seq = _next_sync_seq(room_code)
+    duration_val = float(barrier.get("duration") or existing_rt.get("duration") or 0.0)
+    room_playback_runtime[room_code] = {
+        "currentTime": target_time,
+        "playing": True,
+        "playbackRate": pb_rate,
+        "provider": barrier.get("provider") or existing_rt.get("provider"),
+        "fileId": barrier.get("fileId") or existing_rt.get("fileId"),
+        "mediaId": barrier.get("mediaId") or existing_rt.get("mediaId"),
+        "updatedAtMs": now_ms,
+        "syncSeq": seq,
+        "operationId": op_id,
+        "scheduledStartAt": scheduled_start_ms,
+        "controllerUsername": controller_username,
+        "duration": duration_val,
+    }
+    await room_manager.broadcast(
+        f"/topic/room/{room_code}/sync",
+        json.dumps(
+            {
+                "action": "PLAY",
+                "reason": "COORDINATED_SEEK_RESUME",
+                "resumeReason": reason,
+                "roomCode": room_code,
+                "sender": controller_username,
+                "controllerUsername": controller_username,
+                "isController": True,
+                "playing": True,
+                "isPlaying": True,
+                "currentTime": target_time,
+                "currentPosition": target_time,
+                "duration": duration_val,
+                "playbackRate": pb_rate,
+                "operationId": op_id,
+                "playbackRevision": seq,
+                "syncSeq": seq,
+                "scheduledStartAt": scheduled_start_ms,
+                "serverTimestamp": now_ms,
+                "status": "playing",
+                "updated_at": now_ms,
+                "ackedCount": len(barrier.get("ackedUsers") or ()),
+                "expectedCount": len(barrier.get("expectedUsers") or ()),
+            }
+        ),
+    )
+
+
+def _next_sync_seq(room_code: str, *, min_floor: int = 0) -> int:
+    prev = int(_sync_seq_counters.get(room_code, 0) or 0)
+    next_val = max(prev, int(min_floor or 0)) + 1
     _sync_seq_counters[room_code] = next_val
     return next_val
 
@@ -1182,23 +1317,48 @@ def _compute_live_playback_snapshot(room_doc: dict, now_ms: Optional[int] = None
         base_time = float(runtime.get("currentTime") or 0.0)
         ref_ms = int(rt_updated_ms)
         is_playing_now = bool(runtime.get("playing", playback.get("playing", False)))
+        pb_rate = float(runtime.get("playbackRate", playback.get("playbackRate", 1.0)) or 1.0)
+        op_id = runtime.get("operationId") or playback.get("operationId")
+        scheduled_start_ms = runtime.get("scheduledStartAt")
+        media_id = runtime.get("mediaId") or playback.get("mediaId")
+        rev = max(int(runtime.get("syncSeq", 0) or 0), int(playback.get("playbackRevision", 0) or 0))
     else:
         base_time = float(playback.get("currentTime") or 0.0)
         ref_ms = int(rt_updated_ms) if rt_updated_ms is not None else db_updated_ms
         is_playing_now = bool(playback.get("playing", False))
+        pb_rate = float(playback.get("playbackRate", runtime.get("playbackRate", 1.0)) or 1.0)
+        op_id = playback.get("operationId") or runtime.get("operationId")
+        scheduled_start_ms = playback.get("scheduledStartAt")
+        media_id = playback.get("mediaId") or runtime.get("mediaId")
+        rev = max(int(playback.get("playbackRevision", 0) or 0), int(runtime.get("syncSeq", 0) or 0))
 
-    pb_rate = float(runtime.get("playbackRate", 1.0) or 1.0)
     live_time = base_time
     if is_playing_now and ref_ms:
-        elapsed_s = max(0.0, (ts_ms - int(ref_ms)) / 1000.0)
+        effective_start_ms = int(scheduled_start_ms) if isinstance(scheduled_start_ms, (int, float)) and int(scheduled_start_ms) > int(ref_ms) else int(ref_ms)
+        elapsed_s = max(0.0, (ts_ms - effective_start_ms) / 1000.0)
         live_time = base_time + (elapsed_s * pb_rate)
 
+    if media_id is None:
+        if room_doc.get("currentVideoId") is not None:
+            media_id = str(room_doc["currentVideoId"])
+        elif room_doc.get("currentPublicLibraryItemId") is not None:
+            media_id = str(room_doc["currentPublicLibraryItemId"])
+        elif room_doc.get("currentVideoLegacyId") is not None:
+            media_id = str(room_doc["currentVideoLegacyId"])
+
     return {
+        "roomId": str(room_doc.get("_id") or ""),
+        "mediaId": media_id,
         "playing": is_playing_now,
+        "isPlaying": is_playing_now,
         "currentTime": max(0.0, float(live_time)),
+        "currentPosition": max(0.0, float(live_time)),
         "playbackRate": pb_rate,
         "updatedAtMs": ts_ms,
-        "syncSeq": int(runtime.get("syncSeq", 0) or 0),
+        "syncSeq": rev,
+        "playbackRevision": rev,
+        "operationId": op_id,
+        "scheduledStartAt": int(scheduled_start_ms) if scheduled_start_ms is not None else None,
         "provider": runtime.get("provider"),
         "fileId": runtime.get("fileId"),
         "controllerUsername": runtime.get("controllerUsername"),
@@ -1279,10 +1439,16 @@ async def serialize_room_async(
     if payload is not None and include_playback_state and isinstance(payload.get("playbackState"), dict):
         live = _compute_live_playback_snapshot(room_doc)
         payload["playbackState"]["playing"] = live["playing"]
+        payload["playbackState"]["isPlaying"] = live["isPlaying"]
         payload["playbackState"]["currentTime"] = live["currentTime"]
+        payload["playbackState"]["currentPosition"] = live["currentPosition"]
         payload["playbackState"]["playbackRate"] = live["playbackRate"]
         payload["playbackState"]["serverTimestamp"] = live["updatedAtMs"]
         payload["playbackState"]["syncSeq"] = live["syncSeq"]
+        payload["playbackState"]["playbackRevision"] = live["playbackRevision"]
+        payload["playbackState"]["operationId"] = live.get("operationId")
+        payload["playbackState"]["scheduledStartAt"] = live.get("scheduledStartAt")
+        payload["playbackState"]["mediaId"] = live.get("mediaId")
         if live.get("controllerUsername"):
             payload["playbackState"]["controllerUsername"] = live["controllerUsername"]
     if payload is not None and creator_doc is not None and creator_doc.get("legacyId") is not None:
@@ -2886,7 +3052,7 @@ def _stream_range_response(
     )
 
 
-@app.get("/api/videos/{video_id}/stream")
+@app.api_route("/api/videos/{video_id}/stream", methods=["GET", "HEAD"])
 async def stream_video(video_id: str, request: Request, user: dict = Depends(get_current_user)):
     mongo_db = get_mongo_database()
     if mongo_db is None:
@@ -3532,6 +3698,8 @@ async def _pause_room_playback_on_controller_disconnect(
 async def _revoke_user_room_runtime(room_code: str, username: str) -> None:
     """Revoke all ephemeral state, STOMP room subs, and browser/video/audio WS sockets for a user in a room."""
     _clear_user_room_location(room_code, username)
+    _invalidate_playback_session_cache(room_code=room_code, username=username)
+    playback_metrics.remove_member(room_code, username)
     ready_bucket = viewer_ready_db.get(room_code)
     if ready_bucket is not None:
         ready_bucket.pop(username, None)
@@ -3556,6 +3724,9 @@ async def _revoke_user_room_runtime(room_code: str, username: str) -> None:
 async def _close_room_runtime(room_code: str, actor_username: str, mongo_db) -> None:
     """Teardown all runtime state, STOMP sockets, metrics dicts, and browser sessions for an ended room."""
     _clear_all_room_locations(room_code)
+    _cancel_room_seek_barrier(room_code)
+    _invalidate_playback_session_cache(room_code=room_code)
+    playback_metrics.clear_room(room_code)
     room_playback_runtime.pop(room_code, None)
     _sync_seq_counters.pop(room_code, None)
     viewer_ready_db.pop(room_code, None)
@@ -3605,6 +3776,8 @@ async def _execute_remove_room_member(
         raise HTTPException(status_code=404, detail="User is not a member of this room.")
 
     _clear_user_room_location(room_code, clean_target)
+    _invalidate_playback_session_cache(room_code=room_code, username=clean_target)
+    playback_metrics.remove_member(room_code, clean_target)
     await PermissionAuditRepository(mongo_db).record_event(
         event_type="ROOM_PARTICIPANT_KICKED",
         actor_username=actor_username,
@@ -4072,6 +4245,27 @@ async def get_analytics(code: str, user: dict = Depends(get_current_user)):
     }
 
 
+@app.get("/api/rooms/{code}/playback-metrics")
+async def get_room_playback_metrics(code: str, user: dict = Depends(get_current_user)):
+    """Internal performance and synchronization diagnostics (admin-scoped participant breakdown, zero URLs/secrets)."""
+    mongo_db = get_mongo_database()
+    room_doc = await ensure_room_membership_async(
+        code, user["username"], verified_user_id=user["mongoId"]
+    )
+    is_admin = RoomRepository.is_creator(room_doc, user["mongoId"])
+    if not is_admin and mongo_db is not None:
+        is_admin = await RoomMembershipRepository(mongo_db).is_room_admin(
+            room_code=room_doc["code"], username=user["username"]
+        )
+    if not is_admin and user.get("role") == "ROLE_ADMIN" and user.get("isTeamMember"):
+        is_admin = True
+
+    snap = playback_metrics.snapshot(room_code=room_doc["code"])
+    if not is_admin and isinstance(snap.get("room"), dict):
+        snap["room"]["participants"] = []
+    return snap
+
+
 class RoomSelectPublicLibraryVideoRequest(BaseModel):
     itemId: str
 
@@ -4105,6 +4299,7 @@ async def _activate_room_public_library_video(
     )
     # Never place Drive file IDs, URLs, or caller-specific playback grants in STOMP broadcasts
     broadcast_video = PublicDriveItemRepository.serialize_item(pub_doc)
+    _cancel_room_seek_barrier(code)
     viewer_ready_db[code] = {}
     vid_change_seq = _next_sync_seq(code)
     room_playback_runtime[code] = {
@@ -4204,6 +4399,7 @@ async def change_room_video(code: str, video_id: str, user: dict = Depends(get_c
     )
 
     # Reset viewer pre-buffer gate for this room and update runtime playback metadata
+    _cancel_room_seek_barrier(code)
     viewer_ready_db[code] = {}
     vid_change_seq = _next_sync_seq(code)
     room_playback_runtime[code] = {
@@ -4568,10 +4764,17 @@ async def _resolve_drive_credentials_for_user(
     user_id: str,
     *,
     prefer_public: bool = False,
+    use_stream_cache: bool = False,
 ) -> tuple[Optional[str], Optional[str], str]:
     cfg = get_drive_oauth_config()
     if prefer_public:
         return None, cfg.api_key, "public_api"
+
+    cache_key = (id(mongo_db), str(user_id))
+    if use_stream_cache:
+        cached = _stream_drive_cred_cache.get(cache_key)
+        if cached is not None and cached[3] > time.monotonic():
+            return cached[0], cached[1], cached[2]
 
     conn_repo = GoogleDriveConnectionRepository(mongo_db)
     conn_doc = await conn_repo.get_by_user_id(user_id)
@@ -4580,9 +4783,19 @@ async def _resolve_drive_credentials_for_user(
             user_id=user_id,
             connection_repo=conn_repo,
         )
-        return access_token, cfg.api_key, "oauth"
+        res = (access_token, cfg.api_key, "oauth")
+        if use_stream_cache:
+            if len(_stream_drive_cred_cache) > 1000:
+                _stream_drive_cred_cache.clear()
+            _stream_drive_cred_cache[cache_key] = (access_token, cfg.api_key, "oauth", time.monotonic() + 15.0)
+        return res
 
-    return None, cfg.api_key, "public_api"
+    res = (None, cfg.api_key, "public_api")
+    if use_stream_cache:
+        if len(_stream_drive_cred_cache) > 1000:
+            _stream_drive_cred_cache.clear()
+        _stream_drive_cred_cache[cache_key] = (None, cfg.api_key, "public_api", time.monotonic() + 15.0)
+    return res
 
 
 def _validate_direct_adaptive_url(raw_url: str) -> str:
@@ -4679,6 +4892,7 @@ async def google_drive_oauth_callback(
             granted_scopes=exchanged["grantedScopes"],
             connection_status="CONNECTED",
         )
+        _invalidate_playback_session_cache(user_id=exchanged["userId"])
         serialized = GoogleDriveConnectionRepository.serialize_connection(saved_doc)
         if mode == "json":
             resp: Response = JSONResponse(content={"connected": True, "connection": serialized})
@@ -4750,6 +4964,7 @@ async def complete_google_drive_gis_token(
             granted_scopes=verified["grantedScopes"],
             connection_status="CONNECTED",
         )
+        _invalidate_playback_session_cache(user_id=user["mongoId"])
         return {
             "connected": True,
             "connection": GoogleDriveConnectionRepository.serialize_connection(saved_doc),
@@ -4766,6 +4981,7 @@ async def disconnect_google_drive(user: dict = Depends(get_current_user)):
 
     conn_repo = GoogleDriveConnectionRepository(mongo_db)
     updated = await revoke_google_drive_connection(user_id=user["mongoId"], connection_repo=conn_repo)
+    _invalidate_playback_session_cache(user_id=user["mongoId"])
     return {
         "disconnected": True,
         "connection": GoogleDriveConnectionRepository.serialize_connection(updated),
@@ -5029,70 +5245,98 @@ async def create_google_drive_playback_session(
             if parsed_variants:
                 qualities = parsed_variants
 
-        created_doc = await pb_repo.create_session(
-            session_id=session_id,
-            owner_user_id=user["mongoId"],
-            owner_username=user["username"],
-            room_code=room_code_norm,
-            provider="google_drive",
-            file_id=clean_file_id,
-            file_name=probed["fileName"],
-            mime_type=probed["mimeType"],
-            file_size=probed["fileSize"],
-            duration_seconds=probed["durationSeconds"],
-            resolution=probed.get("resolution"),
-            playback_method=probed["playbackMethod"],
-            connection_mode=probed.get("connectionMode") or conn_mode,
-            is_public_access=probed["isPublicAccess"],
-            supports_range=probed["supportsRange"],
-            has_adaptive_manifest=probed["isAdaptiveManifest"],
-            adaptive_manifest_type=probed.get("adaptiveManifestType"),
+        return await _create_drive_playback_session_from_probed(
+            pb_repo=pb_repo,
+            request=request,
+            response=response,
+            user=user,
+            room_code_norm=room_code_norm,
+            clean_file_id=clean_file_id,
+            conn_mode=conn_mode,
+            probed=probed,
             qualities=qualities,
-            preview_url=probed.get("previewUrl"),
-            compatibility_warning=probed.get("compatibilityNote"),
             ttl_seconds=ttl_seconds,
         )
-
-        # Bind signed HttpOnly cookie so HTML5 <video> streams without JWT or OAuth tokens in URLs
-        expires_epoch = int(time.time()) + ttl_seconds
-        cookie_token = sign_playback_cookie_token(
-            session_id=session_id,
-            user_id=user["mongoId"],
-            expires_epoch=expires_epoch,
-        )
-        is_https = (
-            request.url.scheme == "https"
-            or (request.headers.get("x-forwarded-proto") or "").lower() == "https"
-        )
-        response.set_cookie(
-            key=f"movbee_pb_{session_id}",
-            value=cookie_token,
-            max_age=ttl_seconds,
-            httponly=True,
-            secure=is_https,
-            samesite="none" if is_https else "lax",
-            path="/api/google-drive/playback",
-        )
-
-        payload = PlaybackSessionRepository.serialize_session(created_doc)
-        payload["streamUrl"] = f"/api/google-drive/playback/{session_id}/stream"
-        payload["manifestUrl"] = (
-            f"/api/google-drive/playback/{session_id}/manifest"
-            if probed["isAdaptiveManifest"]
-            else None
-        )
-        payload["streamGrant"] = sign_playback_stream_grant(
-            session_id=session_id,
-            owner_user_id=user["mongoId"],
-            expires_epoch=expires_epoch,
-        )
-        payload["thumbnail"] = probed.get("thumbnail")
-        payload["playableInHtml5"] = probed["playableInHtml5"]
-        return payload
     except HTTPException:
         raise
     except Exception as exc:
         raise _translate_drive_exception(exc) from exc
+
+
+async def _create_drive_playback_session_from_probed(
+    *,
+    pb_repo: PlaybackSessionRepository,
+    request: Request,
+    response: Response,
+    user: dict,
+    room_code_norm: Optional[str],
+    clean_file_id: str,
+    conn_mode: str,
+    probed: dict,
+    qualities: list,
+    ttl_seconds: int = 14400,
+) -> dict:
+    session_id = f"pb_{secrets.token_urlsafe(24)}"
+    created_doc = await pb_repo.create_session(
+        session_id=session_id,
+        owner_user_id=user["mongoId"],
+        owner_username=user["username"],
+        room_code=room_code_norm,
+        provider="google_drive",
+        file_id=clean_file_id,
+        file_name=probed["fileName"],
+        mime_type=probed["mimeType"],
+        file_size=probed["fileSize"],
+        duration_seconds=probed["durationSeconds"],
+        resolution=probed.get("resolution"),
+        playback_method=probed["playbackMethod"],
+        connection_mode=probed.get("connectionMode") or conn_mode,
+        is_public_access=probed["isPublicAccess"],
+        supports_range=probed["supportsRange"],
+        has_adaptive_manifest=probed["isAdaptiveManifest"],
+        adaptive_manifest_type=probed.get("adaptiveManifestType"),
+        qualities=qualities,
+        preview_url=probed.get("previewUrl"),
+        compatibility_warning=probed.get("compatibilityNote"),
+        ttl_seconds=ttl_seconds,
+    )
+
+    # Bind signed HttpOnly cookie so HTML5 <video> streams without JWT or OAuth tokens in URLs
+    expires_epoch = int(time.time()) + ttl_seconds
+    cookie_token = sign_playback_cookie_token(
+        session_id=session_id,
+        user_id=user["mongoId"],
+        expires_epoch=expires_epoch,
+    )
+    is_https = (
+        request.url.scheme == "https"
+        or (request.headers.get("x-forwarded-proto") or "").lower() == "https"
+    )
+    response.set_cookie(
+        key=f"movbee_pb_{session_id}",
+        value=cookie_token,
+        max_age=ttl_seconds,
+        httponly=True,
+        secure=is_https,
+        samesite="none" if is_https else "lax",
+        path="/api/google-drive/playback",
+    )
+
+    payload = PlaybackSessionRepository.serialize_session(created_doc)
+    payload["streamUrl"] = f"/api/google-drive/playback/{session_id}/stream"
+    payload["manifestUrl"] = (
+        f"/api/google-drive/playback/{session_id}/manifest"
+        if probed["isAdaptiveManifest"]
+        else None
+    )
+    payload["streamGrant"] = sign_playback_stream_grant(
+        session_id=session_id,
+        owner_user_id=user["mongoId"],
+        expires_epoch=expires_epoch,
+    )
+    payload["thumbnail"] = probed.get("thumbnail")
+    payload["playableInHtml5"] = probed["playableInHtml5"]
+    return payload
 
 
 async def _authorize_playback_session_request(
@@ -5101,28 +5345,47 @@ async def _authorize_playback_session_request(
     authorization: Optional[str],
     mongo_db,
 ) -> dict:
-    pb_repo = PlaybackSessionRepository(mongo_db)
-    session_doc = await pb_repo.get_by_session_id(session_id)
+    db_cache_id = id(mongo_db)
+    now_m = time.monotonic()
+    cached_entry = _playback_session_auth_cache.get((db_cache_id, session_id))
+    if cached_entry is not None and cached_entry[1] > now_m:
+        session_doc = cached_entry[0]
+    else:
+        pb_repo = PlaybackSessionRepository(mongo_db)
+        session_doc = await pb_repo.get_by_session_id(session_id)
+        if session_doc:
+            if len(_playback_session_auth_cache) > 1000:
+                _playback_session_auth_cache.clear()
+            _playback_session_auth_cache[(db_cache_id, session_id)] = (session_doc, now_m + 20.0)
+
     if not session_doc:
         raise HTTPException(status_code=404, detail="Playback session not found.")
 
     eff_status = PlaybackSessionRepository._effective_status(session_doc)
     if eff_status == "EXPIRED":
+        _invalidate_playback_session_cache(session_id=session_id)
         raise HTTPException(status_code=410, detail="Playback session expired. Please retry playback.")
     if eff_status != "ACTIVE":
+        _invalidate_playback_session_cache(session_id=session_id)
         raise HTTPException(status_code=410, detail="Playback session has been released.")
 
     caller_user_id: Optional[str] = None
     caller_username: Optional[str] = None
+    owner_id = str(session_doc.get("ownerUserId") or "")
+    owner_username = str(session_doc.get("ownerUsername") or "")
 
     if authorization and authorization.startswith("Bearer "):
         token = authorization[len("Bearer "):].strip()
         try:
             uname = verify_jwt(token)
-            udoc = await _get_user_repo().get_by_username(uname)
-            if udoc and bool(udoc.get("active", True)):
-                caller_user_id = str(udoc["_id"])
-                caller_username = udoc["username"]
+            if owner_username and uname == owner_username and cached_entry is not None and cached_entry[1] > now_m:
+                caller_user_id = owner_id
+                caller_username = owner_username
+            else:
+                udoc = await _get_user_repo().get_by_username(uname)
+                if udoc and bool(udoc.get("active", True)):
+                    caller_user_id = str(udoc["_id"])
+                    caller_username = udoc["username"]
         except Exception as exc:
             raise HTTPException(status_code=401, detail="Invalid or expired authentication token.") from exc
 
@@ -5130,12 +5393,15 @@ async def _authorize_playback_session_request(
         cookie_val = request.cookies.get(f"movbee_pb_{session_id}")
         verified_uid = verify_playback_cookie_token(cookie_val, expected_session_id=session_id)
         if verified_uid:
-            udoc = await UserRepository(mongo_db).get_by_id(verified_uid)
-            if udoc and bool(udoc.get("active", True)):
-                caller_user_id = str(udoc["_id"])
-                caller_username = udoc["username"]
+            if verified_uid == owner_id and owner_username:
+                caller_user_id = owner_id
+                caller_username = owner_username
+            else:
+                udoc = await UserRepository(mongo_db).get_by_id(verified_uid)
+                if udoc and bool(udoc.get("active", True)):
+                    caller_user_id = str(udoc["_id"])
+                    caller_username = udoc["username"]
 
-    owner_id = str(session_doc.get("ownerUserId") or "")
     if caller_user_id is None and owner_id:
         pb_grant = request.query_params.get("pb")
         if verify_playback_stream_grant(
@@ -5143,10 +5409,14 @@ async def _authorize_playback_session_request(
             expected_session_id=session_id,
             expected_owner_user_id=owner_id,
         ):
-            udoc = await UserRepository(mongo_db).get_by_id(owner_id)
-            if udoc and bool(udoc.get("active", True)):
-                caller_user_id = str(udoc["_id"])
-                caller_username = udoc["username"]
+            if owner_username:
+                caller_user_id = owner_id
+                caller_username = owner_username
+            else:
+                udoc = await UserRepository(mongo_db).get_by_id(owner_id)
+                if udoc and bool(udoc.get("active", True)):
+                    caller_user_id = str(udoc["_id"])
+                    caller_username = udoc["username"]
 
     if caller_user_id is None or caller_username is None:
         raise HTTPException(status_code=401, detail="Unauthorized: authentication required for playback stream.")
@@ -5157,8 +5427,15 @@ async def _authorize_playback_session_request(
             detail="Playback session belongs to another user. Request your own authorized playback session.",
         )
 
-    if session_doc.get("roomCode"):
-        await ensure_room_membership_async(session_doc["roomCode"], caller_username)
+    room_code = session_doc.get("roomCode")
+    if room_code:
+        member_key = (db_cache_id, str(room_code), caller_username)
+        member_exp = _room_member_auth_cache.get(member_key, 0.0)
+        if member_exp <= now_m:
+            await ensure_room_membership_async(room_code, caller_username)
+            if len(_room_member_auth_cache) > 2000:
+                _room_member_auth_cache.clear()
+            _room_member_auth_cache[member_key] = now_m + 20.0
 
     return session_doc
 
@@ -5211,6 +5488,28 @@ async def get_google_drive_playback_manifest(
         raise _translate_drive_exception(exc) from exc
 
 
+@app.head("/api/google-drive/playback/{session_id}/stream")
+async def head_google_drive_playback_session(
+    session_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+    session_doc = await _authorize_playback_session_request(session_id, request, authorization, mongo_db)
+    total_size = int(session_doc.get("fileSize") or 0)
+    headers = {
+        "Accept-Ranges": "bytes" if session_doc.get("supportsRange", True) else "none",
+        "Content-Type": str(session_doc.get("mimeType") or "video/mp4"),
+        "Cache-Control": "no-store, private",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if total_size > 0:
+        headers["Content-Length"] = str(total_size)
+    return Response(status_code=200, headers=headers)
+
+
 @app.get("/api/google-drive/playback/{session_id}/stream")
 async def stream_google_drive_playback_session(
     session_id: str,
@@ -5231,10 +5530,17 @@ async def stream_google_drive_playback_session(
     forwarded_range: Optional[str] = None
     if range_header:
         try:
-            start, end = parse_and_validate_http_range(range_header, total_size)
+            parsed = parse_and_validate_http_range(range_header, total_size)
+            if parsed is None:
+                raise DriveValidationError("Empty or invalid Range.")
+            start, end = parsed
             forwarded_range = f"bytes={start}-{end}"
         except DriveValidationError as exc:
-            headers = {"Content-Range": f"bytes */{total_size}"} if total_size > 0 else {}
+            playback_metrics.record_range_response(status_code=416, had_range_header=True)
+            headers = {
+                "Accept-Ranges": "bytes",
+                **({"Content-Range": f"bytes */{total_size}"} if total_size > 0 else {}),
+            }
             raise HTTPException(status_code=416, detail=str(exc), headers=headers) from exc
 
     try:
@@ -5242,6 +5548,7 @@ async def stream_google_drive_playback_session(
             mongo_db,
             str(session_doc["ownerUserId"]),
             prefer_public=(session_doc.get("connectionMode") in {"public_api", "public_web"}),
+            use_stream_cache=True,
         )
         status_code, out_headers, byte_iter = await stream_drive_file_range(
             file_id=file_id,
@@ -5279,6 +5586,7 @@ async def release_google_drive_playback_session(
             raise HTTPException(status_code=403, detail="Not authorized to release this playback session.")
 
     updated = await pb_repo.mark_status(session_id, "RELEASED")
+    _invalidate_playback_session_cache(session_id=session_id)
     response.delete_cookie(f"movbee_pb_{session_id}", path="/api/google-drive/playback")
     return {"released": True, "session": PlaybackSessionRepository.serialize_session(updated)}
 
@@ -5287,6 +5595,8 @@ async def release_google_drive_playback_session(
 async def select_room_drive_video(
     code: str,
     req: RoomSelectDriveVideoRequest,
+    request: Request,
+    response: Response,
     user: dict = Depends(get_current_user),
 ):
     """Validate and select a Google Drive video directly into an active Movbee watchroom."""
@@ -5297,7 +5607,7 @@ async def select_room_drive_video(
     await require_room_controller_async(code, user)
     try:
         clean_file_id = validate_drive_file_id(req.fileId)
-        access_token, api_key, _ = await _resolve_drive_credentials_for_user(
+        access_token, api_key, conn_mode = await _resolve_drive_credentials_for_user(
             mongo_db, user["mongoId"], prefer_public=req.preferPublic
         )
         probed = await probe_drive_file_playback(
@@ -5379,6 +5689,7 @@ async def select_room_drive_video(
         viewer_user_id=user["mongoId"],
     )
 
+    _cancel_room_seek_barrier(code)
     viewer_ready_db[code] = {}
     drive_sel_seq = _next_sync_seq(code)
     room_playback_runtime[code] = {
@@ -5387,10 +5698,40 @@ async def select_room_drive_video(
         "playbackRate": 1.0,
         "provider": "google_drive",
         "fileId": clean_file_id,
+        "mediaId": str(vdoc["_id"]),
         "updatedAtMs": int(time.time() * 1000),
         "syncSeq": drive_sel_seq,
+        "operationId": None,
+        "scheduledStartAt": None,
         "controllerUsername": user["username"],
+        "duration": float(probed.get("durationSeconds") or 0.0),
     }
+
+    qualities = list(probed.get("qualities") or [])
+    if probed.get("isAdaptiveManifest") and probed.get("adaptiveManifestType") == "hls":
+        try:
+            manifest_txt, _ = await fetch_drive_small_text(
+                file_id=clean_file_id,
+                access_token=access_token,
+                api_key=api_key,
+            )
+            parsed_variants = parse_hls_master_variants(manifest_txt)
+            if parsed_variants:
+                qualities = parsed_variants
+        except Exception:
+            pass
+
+    host_playback = await _create_drive_playback_session_from_probed(
+        pb_repo=PlaybackSessionRepository(mongo_db),
+        request=request,
+        response=response,
+        user=user,
+        room_code_norm=code,
+        clean_file_id=clean_file_id,
+        conn_mode=probed.get("connectionMode") or conn_mode,
+        probed=probed,
+        qualities=qualities,
+    )
 
     await room_manager.broadcast(
         f"/topic/room/{code}/sync",
@@ -5406,6 +5747,7 @@ async def select_room_drive_video(
                 "playing": False,
                 "playbackRate": 1.0,
                 "syncSeq": drive_sel_seq,
+                "playbackRevision": drive_sel_seq,
                 "isPublicAccess": probed["isPublicAccess"],
                 "controllerUsername": user["username"],
                 "serverTimestamp": int(time.time() * 1000),
@@ -5416,6 +5758,7 @@ async def select_room_drive_video(
     return {
         "room": serialized_room,
         "driveFile": probed,
+        "hostPlayback": host_playback,
         "sharingNotice": (
             None
             if probed["isPublicAccess"]
@@ -5788,7 +6131,7 @@ def _serve_local_file(path: str, total_size: int, content_type: str, range_heade
 # Upgraded Drive stream endpoint  (cache-aware)
 # ─────────────────────────────────────────────────────────────────────────────
 
-@app.get("/api/drive/stream/{file_id}")
+@app.api_route("/api/drive/stream/{file_id}", methods=["GET", "HEAD"])
 async def stream_drive_video(file_id: str, request: Request, user: dict = Depends(get_current_user)):
     """Authorized official Drive Range stream without full-file disk downloads."""
     mongo_db = get_mongo_database()
@@ -5796,14 +6139,48 @@ async def stream_drive_video(file_id: str, request: Request, user: dict = Depend
         raise HTTPException(status_code=503, detail="Database is unavailable")
 
     range_header = request.headers.get("range")
+    forwarded_range: Optional[str] = None
+    if range_header:
+        try:
+            parsed = parse_and_validate_http_range(range_header, 0)
+            if parsed is None:
+                raise DriveValidationError("Empty or invalid Range.")
+            start, end = parsed
+            forwarded_range = f"bytes={start}-{end}"
+        except DriveValidationError as exc:
+            playback_metrics.record_range_response(status_code=416, had_range_header=True)
+            raise HTTPException(status_code=416, detail=str(exc), headers={"Accept-Ranges": "bytes"}) from exc
+
     try:
         clean_id = validate_drive_file_id(file_id)
-        access_token, api_key, _ = await _resolve_drive_credentials_for_user(mongo_db, user["mongoId"])
+        if request.method == "HEAD":
+            access_token, api_key, _ = await _resolve_drive_credentials_for_user(
+                mongo_db, user["mongoId"], use_stream_cache=True
+            )
+            probed = await probe_drive_file_playback(
+                file_id=clean_id,
+                user_rate_key=user["mongoId"],
+                access_token=access_token,
+                api_key=api_key,
+            )
+            headers = {
+                "Accept-Ranges": "bytes" if probed.get("supportsRange", True) else "none",
+                "Content-Type": str(probed.get("mimeType") or "video/mp4"),
+                "Cache-Control": "no-store, private",
+                "X-Content-Type-Options": "nosniff",
+            }
+            if int(probed.get("fileSize") or 0) > 0:
+                headers["Content-Length"] = str(int(probed["fileSize"]))
+            return Response(status_code=200, headers=headers)
+
+        access_token, api_key, _ = await _resolve_drive_credentials_for_user(
+            mongo_db, user["mongoId"], use_stream_cache=True
+        )
         status_code, out_headers, byte_iter = await stream_drive_file_range(
             file_id=clean_id,
             access_token=access_token,
             api_key=api_key,
-            range_header=range_header,
+            range_header=forwarded_range,
         )
         return StreamingResponse(byte_iter, status_code=status_code, headers=out_headers)
     except HTTPException:
@@ -6120,6 +6497,12 @@ async def _handle_stomp_member_departed(
 
     was_connected = username in room_manager.get_members(room_code)
     room_manager.remove_member(room_code, username)
+    playback_metrics.remove_member(room_code, username)
+    barrier = _room_seek_barriers.get(room_code)
+    if barrier is not None:
+        remaining = room_manager.get_members(room_code)
+        if remaining and barrier["ackedUsers"].issuperset(remaining):
+            await _complete_coordinated_seek_barrier(room_code, barrier, reason="ALL_READY")
     ready_bucket = viewer_ready_db.get(room_code)
     if ready_bucket is not None:
         ready_bucket.pop(username, None)
@@ -6423,6 +6806,49 @@ async def websocket_endpoint(websocket: WebSocket):
                         creator_username = (room_doc.get("creator") or {}).get("username") or ""
                         runtime = room_playback_runtime.get(room_code, {})
 
+                        if action_type == "CLOCK_PING":
+                            client_send_ms = _parse_finite_int(msg_data.get("clientSendMs"))
+                            await room_manager.send_to_connection(
+                                conn,
+                                f"/topic/room/{room_code}/sync",
+                                json.dumps(
+                                    {
+                                        "action": "CLOCK_PONG",
+                                        "roomCode": room_code,
+                                        "clientSendMs": client_send_ms,
+                                        "serverRecvMs": now_ms,
+                                        "serverSendMs": int(time.time() * 1000),
+                                        "serverTimestamp": int(time.time() * 1000),
+                                    }
+                                ),
+                            )
+                            continue
+
+                        if action_type == "PLAYBACK_METRICS":
+                            playback_metrics.record_client_telemetry(room_code, conn.username, msg_data)
+                            rtt_val = _parse_finite_int(msg_data.get("rttMs"))
+                            if rtt_val is not None and 0 <= rtt_val <= 120000:
+                                playback_metrics.record_ws_latency(room_code, rtt_val // 2)
+                            continue
+
+                        if action_type == "SEEK_ACK":
+                            barrier = _room_seek_barriers.get(room_code)
+                            ack_op_id = str(msg_data.get("operationId") or "")
+                            ack_rev = _parse_finite_int(msg_data.get("playbackRevision")) or 0
+                            if (
+                                barrier is not None
+                                and ack_op_id
+                                and ack_op_id == barrier.get("operationId")
+                                and ack_rev >= int(barrier.get("playbackRevision") or 0)
+                            ):
+                                barrier["ackedUsers"].add(conn.username)
+                                expected = room_manager.get_members(room_code) or barrier["expectedUsers"]
+                                if expected and barrier["ackedUsers"].issuperset(expected):
+                                    await _complete_coordinated_seek_barrier(
+                                        room_code, barrier, reason="ALL_READY"
+                                    )
+                            continue
+
                         # 1. Non-destructive room member sync request / local telemetry events
                         if action_type == "SYNC_REQUEST":
                             live = _compute_live_playback_snapshot(room_doc, now_ms=now_ms)
@@ -6445,19 +6871,25 @@ async def websocket_endpoint(websocket: WebSocket):
                                 "action": "SYNC_STATE",
                                 "room_id": room_code,
                                 "roomCode": room_code,
+                                "mediaId": live.get("mediaId"),
                                 "provider": live["provider"],
                                 "file_id": live["fileId"],
                                 "fileId": live["fileId"],
                                 "status": "playing" if live["playing"] else "paused",
                                 "playing": live["playing"],
+                                "isPlaying": live["isPlaying"],
                                 "current_time": live["currentTime"],
                                 "currentTime": live["currentTime"],
+                                "currentPosition": live["currentPosition"],
                                 "duration": live.get("duration", 0),
                                 "playback_rate": live["playbackRate"],
                                 "playbackRate": live["playbackRate"],
                                 "updated_at": now_ms,
                                 "serverTimestamp": now_ms,
                                 "syncSeq": live["syncSeq"],
+                                "playbackRevision": live["playbackRevision"],
+                                "operationId": live.get("operationId"),
+                                "scheduledStartAt": live.get("scheduledStartAt"),
                                 "controller_user_id": live["lastUpdatedById"],
                                 "controllerUsername": live["controllerUsername"] or creator_username,
                                 "targetUsername": conn.username,
@@ -6470,6 +6902,8 @@ async def websocket_endpoint(websocket: WebSocket):
                             continue
 
                         if action_type == "TIME_HEARTBEAT":
+                            if room_code in _room_seek_barriers:
+                                continue
                             active_controller = runtime.get("controllerUsername") or creator_username
                             controller_online = active_controller in room_manager.get_members(room_code)
                             is_hb_ctrl = conn.username == active_controller
@@ -6501,13 +6935,19 @@ async def websocket_endpoint(websocket: WebSocket):
 
                                 playback = room_doc.get("playbackState") or {}
                                 hb_playing = bool(msg_data.get("playing")) if "playing" in msg_data else bool(playback.get("playing", False))
-                                seq = _next_sync_seq(room_code)
+                                seq = _next_sync_seq(
+                                    room_code,
+                                    min_floor=int(playback.get("playbackRevision") or 0),
+                                )
                                 room_playback_runtime[room_code] = {
                                     "currentTime": hb_time,
                                     "playing": hb_playing,
                                     "playbackRate": hb_rate,
                                     "provider": msg_data.get("provider") or runtime.get("provider"),
                                     "fileId": msg_data.get("fileId") or runtime.get("fileId"),
+                                    "mediaId": runtime.get("mediaId") or playback.get("mediaId"),
+                                    "operationId": runtime.get("operationId") or playback.get("operationId"),
+                                    "scheduledStartAt": runtime.get("scheduledStartAt"),
                                     "updatedAtMs": now_ms,
                                     "syncSeq": seq,
                                     "controllerUsername": conn.username,
@@ -6523,10 +6963,17 @@ async def websocket_endpoint(websocket: WebSocket):
                                         "sender": conn.username,
                                         "controllerUsername": conn.username,
                                         "isController": True,
+                                        "provider": room_playback_runtime[room_code].get("provider"),
+                                        "fileId": room_playback_runtime[room_code].get("fileId"),
+                                        "mediaId": room_playback_runtime[room_code].get("mediaId"),
                                         "playing": hb_playing,
+                                        "isPlaying": hb_playing,
                                         "currentTime": hb_time,
+                                        "currentPosition": hb_time,
                                         "duration": room_playback_runtime[room_code]["duration"],
                                         "playbackRate": hb_rate,
+                                        "operationId": room_playback_runtime[room_code]["operationId"],
+                                        "playbackRevision": seq,
                                         "serverTimestamp": now_ms,
                                         "syncSeq": seq,
                                     }),
@@ -6555,8 +7002,9 @@ async def websocket_endpoint(websocket: WebSocket):
                                 room_code=room_code, username=conn.username
                             )
 
-                        # Viewers reporting individual BUFFERING/PLAYBACK_ERROR never pause the entire room
-                        if action_type in {"BUFFERING", "PLAYBACK_ERROR"} and not has_control:
+                        # Buffering indicators must never cancel seek barriers or mutate persistent playback state;
+                        # viewers reporting individual PLAYBACK_ERROR likewise never pause the room.
+                        if action_type == "BUFFERING" or (action_type == "PLAYBACK_ERROR" and not has_control):
                             try:
                                 buf_time = _parse_finite_float(
                                     msg_data.get("currentTime"), default=0.0, min_val=0.0, strict=True
@@ -6574,7 +7022,8 @@ async def websocket_endpoint(websocket: WebSocket):
                                     {
                                         "action": action_type,
                                         "sender": conn.username,
-                                        "isController": False,
+                                        "controllerUsername": conn.username if has_control else runtime.get("controllerUsername"),
+                                        "isController": bool(has_control),
                                         "currentTime": buf_time,
                                         "reason": msg_data.get("reason"),
                                         "serverTimestamp": now_ms,
@@ -6615,6 +7064,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             latency = now_ms - client_time
                             if 0 < latency < 120000:
                                 room_manager.record_latency(room_code, latency)
+                                playback_metrics.record_ws_latency(room_code, latency)
 
                         if mongo_db is None:
                             err_frame = make_stomp_frame(
@@ -6624,12 +7074,45 @@ async def websocket_endpoint(websocket: WebSocket):
                             await websocket.send_text(err_frame)
                             continue
 
+                        # Any authoritative admin state transition supersedes pending coordinated seek barriers
+                        cancelled_barrier = _cancel_room_seek_barrier(room_code)
+                        op_id = str(msg_data.get("operationId") or f"op_{secrets.token_hex(6)}")[:80]
+                        playback_existing = room_doc.get("playbackState") or {}
+                        was_playing = bool(
+                            msg_data.get("wasPlaying")
+                            if "wasPlaying" in msg_data
+                            else runtime.get("playing", playback_existing.get("playing", False))
+                        )
+                        if action_type == "SEEK" and cancelled_barrier is not None:
+                            was_playing = True
+                        room_members = set(room_manager.get_members(room_code))
+                        use_coord_seek = (
+                            action_type == "SEEK"
+                            and (bool(msg_data.get("coordinatedSeek")) or (cancelled_barrier is not None and was_playing))
+                            and was_playing
+                            and len(room_members) > 1
+                        )
+                        media_ref = (
+                            msg_data.get("mediaId")
+                            or (str(msg_data.get("videoId")) if msg_data.get("videoId") is not None else None)
+                            or runtime.get("mediaId")
+                        )
+
                         try:
                             updated_room = await RoomRepository(mongo_db).update_playback_state(
                                 room_code,
                                 action_type=action_type,
                                 current_time=current_time,
                                 updated_by_id=conn.user_id,
+                                playback_rate=playback_rate,
+                                operation_id=op_id,
+                                scheduled_start_at=(now_ms + COORDINATED_SEEK_BARRIER_MS) if use_coord_seek else None,
+                                force_playing=(
+                                    False
+                                    if use_coord_seek
+                                    else (True if (action_type == "SEEK" and cancelled_barrier is not None and was_playing) else None)
+                                ),
+                                media_id=media_ref,
                             )
                             if updated_room is None:
                                 raise RuntimeError("Room not found during playback state update")
@@ -6644,21 +7127,65 @@ async def websocket_endpoint(websocket: WebSocket):
 
                         updated_playback = updated_room.get("playbackState") or {}
                         is_playing = bool(updated_playback.get("playing", False))
-                        seq = _next_sync_seq(room_code)
+                        seq = _next_sync_seq(
+                            room_code,
+                            min_floor=max(0, int(updated_playback.get("playbackRevision") or 0) - 1),
+                        )
+                        duration_val = _parse_optional_duration(
+                            msg_data.get("duration"),
+                            default=float(runtime.get("duration", 0.0) or 0.0),
+                        )
                         room_playback_runtime[room_code] = {
                             "currentTime": current_time,
                             "playing": is_playing,
                             "playbackRate": playback_rate,
                             "provider": msg_data.get("provider") or runtime.get("provider"),
                             "fileId": msg_data.get("fileId") or runtime.get("fileId"),
+                            "mediaId": media_ref or updated_playback.get("mediaId"),
+                            "operationId": op_id,
+                            "scheduledStartAt": (now_ms + COORDINATED_SEEK_BARRIER_MS) if use_coord_seek else None,
                             "updatedAtMs": now_ms,
                             "syncSeq": seq,
                             "controllerUsername": conn.username,
-                            "duration": _parse_optional_duration(
-                                msg_data.get("duration"),
-                                default=float(runtime.get("duration", 0.0) or 0.0),
-                            ),
+                            "duration": duration_val,
                         }
+
+                        if use_coord_seek:
+                            barrier_entry: dict[str, Any] = {
+                                "operationId": op_id,
+                                "playbackRevision": seq,
+                                "targetTime": current_time,
+                                "playbackRate": playback_rate,
+                                "duration": duration_val,
+                                "provider": room_playback_runtime[room_code]["provider"],
+                                "fileId": room_playback_runtime[room_code]["fileId"],
+                                "mediaId": room_playback_runtime[room_code]["mediaId"],
+                                "controllerUsername": conn.username,
+                                "controllerUserId": conn.user_id,
+                                "expectedUsers": room_members,
+                                "ackedUsers": set(),
+                                "startedAtMs": now_ms,
+                                "timerTask": None,
+                            }
+
+                            async def _seek_barrier_timeout(r_code: str = room_code, b_ref: dict = barrier_entry) -> None:
+                                try:
+                                    await asyncio.sleep(COORDINATED_SEEK_BARRIER_MS / 1000.0)
+                                    await _complete_coordinated_seek_barrier(
+                                        r_code, b_ref, reason="BARRIER_TIMEOUT"
+                                    )
+                                except asyncio.CancelledError:
+                                    return
+
+                            barrier_entry["timerTask"] = asyncio.create_task(_seek_barrier_timeout())
+                            _room_seek_barriers[room_code] = barrier_entry
+                            msg_data["willResume"] = True
+                            msg_data["awaitingSeekAck"] = True
+                            msg_data["scheduledStartAt"] = now_ms + COORDINATED_SEEK_BARRIER_MS
+                        else:
+                            msg_data["willResume"] = False
+                            msg_data["awaitingSeekAck"] = False
+                            msg_data["scheduledStartAt"] = None
 
                         # Always include the authoritative playing state & server timestamp in broadcast
                         msg_data["action"] = action_type
@@ -6666,9 +7193,13 @@ async def websocket_endpoint(websocket: WebSocket):
                         msg_data["controllerUsername"] = conn.username
                         msg_data["isController"] = True
                         msg_data["playing"] = is_playing
+                        msg_data["isPlaying"] = is_playing
                         msg_data["currentTime"] = current_time
-                        msg_data["duration"] = room_playback_runtime[room_code]["duration"]
+                        msg_data["currentPosition"] = current_time
+                        msg_data["duration"] = duration_val
                         msg_data["playbackRate"] = playback_rate
+                        msg_data["operationId"] = op_id
+                        msg_data["playbackRevision"] = seq
                         msg_data["serverTimestamp"] = now_ms
                         msg_data["syncSeq"] = seq
                         msg_data["status"] = "playing" if is_playing else "paused"

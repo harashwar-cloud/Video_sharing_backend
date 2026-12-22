@@ -23,6 +23,8 @@ from urllib.parse import urlparse, parse_qs
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
 
+from app.services.playback_metrics import playback_metrics
+
 logger = logging.getLogger("movbee.google_drive")
 
 DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
@@ -205,16 +207,38 @@ def decrypt_refresh_token(ciphertext: str) -> str:
 _oauth_states: dict[str, dict[str, Any]] = {}
 _access_token_cache: dict[str, tuple[str, float]] = {}
 _user_rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+_inflight_probes: dict[tuple[str, str], asyncio.Future[dict[str, Any]]] = {}
+_public_web_resolved_url_cache: dict[str, tuple[str, float]] = {}
+_public_probe_cache: dict[str, tuple[dict[str, Any], float]] = {}
 
 _OAUTH_STATE_TTL_SECONDS = 600
+_PUBLIC_PROBE_CACHE_TTL_SECONDS = 60.0
 _METADATA_RATE_LIMIT_MAX = int(os.getenv("GOOGLE_DRIVE_RATE_LIMIT_PER_MIN", "90") or 90)
+_INITIAL_OPEN_RANGE_SLICE_BYTES = max(
+    1024 * 1024,
+    min(
+        int(os.getenv("DRIVE_STREAM_INITIAL_OPEN_RANGE_BYTES", str(4096 * 1024)) or (4096 * 1024)),
+        8 * 1024 * 1024,
+    ),
+)
+_OPEN_RANGE_SLICE_BYTES = max(
+    524288,
+    min(int(os.getenv("DRIVE_STREAM_OPEN_RANGE_BYTES", str(1536 * 1024)) or (1536 * 1024)), 8 * 1024 * 1024),
+)
+_STREAM_CHUNK_BYTES = max(
+    32768,
+    min(int(os.getenv("DRIVE_STREAM_CHUNK_BYTES", "131072") or 131072), 524288),
+)
 
 
 def reset_drive_runtime_caches() -> None:
-    """Clear in-memory OAuth state, short-lived access tokens, and rate limiter buckets (tests)."""
+    """Clear in-memory OAuth state, short-lived access tokens, resolved public URLs, and rate buckets."""
     _oauth_states.clear()
     _access_token_cache.clear()
     _user_rate_buckets.clear()
+    _public_web_resolved_url_cache.clear()
+    _public_probe_cache.clear()
+    _inflight_probes.clear()
 
 
 def _enforce_user_rate_limit(bucket_key: str, *, limit_per_minute: int = _METADATA_RATE_LIMIT_MAX) -> None:
@@ -558,8 +582,7 @@ async def get_valid_user_drive_access_token(
         raise DriveConfigurationError("Google Drive OAuth credentials are not configured on the backend.")
 
     refresh_token = decrypt_refresh_token(encrypted_refresh)
-    owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=20.0)
+    client, owns_client = _acquire_drive_stream_client(http_client)
     try:
         resp = await client.post(
             GOOGLE_OAUTH_TOKEN_URL,
@@ -1018,17 +1041,13 @@ async def list_drive_folder_videos(
             await client.aclose()
 
 
-async def probe_drive_file_playback(
+async def _probe_drive_file_playback_impl(
     *,
-    file_id: str,
-    user_rate_key: str,
+    clean_file_id: str,
     access_token: str | None = None,
     api_key: str | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
-    """Fetch official metadata, check accessibility, and issue a tiny 1 KB Range probe (never downloads full video)."""
-    _enforce_user_rate_limit(user_rate_key)
-    clean_file_id = validate_drive_file_id(file_id)
     if not access_token and not api_key:
         return await _probe_public_drive_file_web(
             file_id=clean_file_id,
@@ -1039,8 +1058,7 @@ async def probe_drive_file_playback(
         api_key=api_key,
     )
 
-    owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=20.0)
+    client, owns_client = _acquire_drive_stream_client(http_client)
     try:
         meta_params = {
             **base_params,
@@ -1154,6 +1172,78 @@ async def probe_drive_file_playback(
             await client.aclose()
 
 
+async def probe_drive_file_playback(
+    *,
+    file_id: str,
+    user_rate_key: str,
+    access_token: str | None = None,
+    api_key: str | None = None,
+    http_client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """Fetch official metadata and run a single-flight 1 KB Range probe (deduplicates concurrent probes)."""
+    _enforce_user_rate_limit(user_rate_key)
+    clean_file_id = validate_drive_file_id(file_id)
+
+    if http_client is not None:
+        playback_metrics.record_probe(coalesced=False)
+        return await _probe_drive_file_playback_impl(
+            clean_file_id=clean_file_id,
+            access_token=access_token,
+            api_key=api_key,
+            http_client=http_client,
+        )
+
+    cached_entry = _public_probe_cache.get(clean_file_id)
+    if cached_entry is not None:
+        cached_meta, cached_expires_at = cached_entry
+        if time.monotonic() < cached_expires_at:
+            playback_metrics.record_probe(coalesced=True)
+            copied = dict(cached_meta)
+            copied["connectionMode"] = (
+                "oauth"
+                if access_token
+                else ("public_api" if api_key else "public_web")
+            )
+            return copied
+        _public_probe_cache.pop(clean_file_id, None)
+
+    scope_key = f"oauth:{user_rate_key}" if access_token else ("public_api" if api_key else "public_web")
+    flight_key = (scope_key, clean_file_id)
+    existing_future = _inflight_probes.get(flight_key)
+    if existing_future is not None and not existing_future.done():
+        playback_metrics.record_probe(coalesced=True)
+        return dict(await asyncio.shield(existing_future))
+
+    playback_metrics.record_probe(coalesced=False)
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[dict[str, Any]] = loop.create_future()
+    _inflight_probes[flight_key] = future
+    try:
+        result = await _probe_drive_file_playback_impl(
+            clean_file_id=clean_file_id,
+            access_token=access_token,
+            api_key=api_key,
+            http_client=None,
+        )
+        if result.get("isPublicAccess"):
+            _public_probe_cache[clean_file_id] = (
+                dict(result),
+                time.monotonic() + _PUBLIC_PROBE_CACHE_TTL_SECONDS,
+            )
+        if not future.done():
+            future.set_result(result)
+        return dict(result)
+    except Exception as exc:
+        if not future.done():
+            future.set_exception(exc)
+            # Mark exception retrieved so failed unawaited single-flight probes do not spam asyncio logs.
+            future.exception()
+        raise
+    finally:
+        if _inflight_probes.get(flight_key) is future:
+            _inflight_probes.pop(flight_key, None)
+
+
 def parse_and_validate_http_range(range_header: str | None, total_size: int) -> tuple[int, int] | None:
     """Parse HTTP Range header safely without downloading full content."""
     if not range_header:
@@ -1181,16 +1271,19 @@ def parse_and_validate_http_range(range_header: str | None, total_size: int) -> 
         if end_s:
             end = int(end_s)
         else:
-            # Cap open-ended HTML5 <video> requests (Range: bytes=start-) to 4 MiB slices
-            # for faster seeks, rapid startup, and resilient concurrent room streaming.
-            end = min(total_size - 1, start + 4 * 1024 * 1024 - 1)
+            # Cap open-ended HTML5 <video> requests (Range: bytes=start-) to bounded slices:
+            # 4 MiB at offset 0 covers larger MP4 moov atoms in one round-trip, while keeping
+            # seek offsets compact at 1.5 MiB for responsive scrubbing and low memory overhead.
+            slice_bytes = _INITIAL_OPEN_RANGE_SLICE_BYTES if start == 0 else _OPEN_RANGE_SLICE_BYTES
+            end = min(total_size - 1, start + slice_bytes - 1)
         if start < 0 or start >= total_size or end < start:
             raise DriveValidationError("Requested byte range is outside file bounds.")
         end = min(end, total_size - 1)
         return start, end
 
     start = int(start_s) if start_s else 0
-    end = int(end_s) if end_s else (start + 4 * 1024 * 1024 - 1)
+    slice_bytes = _INITIAL_OPEN_RANGE_SLICE_BYTES if start == 0 else _OPEN_RANGE_SLICE_BYTES
+    end = int(end_s) if end_s else (start + slice_bytes - 1)
     if start < 0 or end < start:
         raise DriveValidationError("Requested byte range is invalid.")
     return start, end
@@ -1216,8 +1309,7 @@ async def fetch_drive_small_text(
         access_token=access_token,
         api_key=api_key,
     )
-    owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=20.0)
+    client, owns_client = _acquire_drive_stream_client(http_client)
     try:
         url = f"{GOOGLE_DRIVE_API_BASE}/files/{clean_file_id}"
         params = {**base_params, "alt": "media", "supportsAllDrives": "true"}
@@ -1264,13 +1356,18 @@ def parse_hls_master_variants(manifest_text: str) -> list[dict[str, Any]]:
     return variants
 
 
+async def _empty_byte_iterator() -> AsyncIterator[bytes]:
+    if False:
+        yield b""
+
+
 async def stream_drive_file_range(
     *,
     file_id: str,
     access_token: str | None = None,
     api_key: str | None = None,
     range_header: str | None = None,
-    chunk_size: int = 262144,
+    chunk_size: int = _STREAM_CHUNK_BYTES,
     http_client: httpx.AsyncClient | None = None,
 ) -> tuple[int, dict[str, str], AsyncIterator[bytes]]:
     """
@@ -1297,6 +1394,7 @@ async def stream_drive_file_range(
     params = {**base_params, "alt": "media", "supportsAllDrives": "true"}
 
     client, owns_client = _acquire_drive_stream_client(http_client)
+    open_t0 = time.monotonic()
 
     stream_ctx = client.stream("GET", url, headers=req_headers, params=params)
     try:
@@ -1304,19 +1402,61 @@ async def stream_drive_file_range(
     except Exception as exc:
         if owns_client:
             await client.aclose()
+        playback_metrics.record_range_response(
+            status_code=502,
+            had_range_header=bool(range_header),
+            open_latency_ms=(time.monotonic() - open_t0) * 1000.0,
+            errored=True,
+        )
         raise DriveUpstreamError("Unable to open Google Drive media stream.") from exc
+
+    open_ms = (time.monotonic() - open_t0) * 1000.0
+
+    if upstream_resp.status_code == 416:
+        try:
+            await upstream_resp.aread()
+            err_416_headers: dict[str, str] = {
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "no-store, private",
+                "X-Content-Type-Options": "nosniff",
+            }
+            cr_416 = upstream_resp.headers.get("content-range")
+            if cr_416:
+                err_416_headers["Content-Range"] = cr_416
+        finally:
+            await stream_ctx.__aexit__(None, None, None)
+            if owns_client:
+                await client.aclose()
+        playback_metrics.record_range_response(
+            status_code=416,
+            had_range_header=bool(range_header),
+            open_latency_ms=open_ms,
+        )
+        return 416, err_416_headers, _empty_byte_iterator()
 
     if upstream_resp.status_code >= 400:
         try:
             await upstream_resp.aread()
+            playback_metrics.record_range_response(
+                status_code=upstream_resp.status_code,
+                had_range_header=bool(range_header),
+                open_latency_ms=open_ms,
+                errored=True,
+            )
             _raise_for_drive_api_error(upstream_resp, context="file", anonymous=anonymous)
         finally:
             await stream_ctx.__aexit__(None, None, None)
             if owns_client:
                 await client.aclose()
 
+    status_code = 206 if upstream_resp.status_code == 206 else 200
+    accept_ranges = "bytes"
+    if range_header and status_code == 200:
+        # Upstream ignored the Range request and returned full 200 content
+        accept_ranges = "none"
+
     out_headers: dict[str, str] = {
-        "Accept-Ranges": "bytes",
+        "Accept-Ranges": accept_ranges,
         "Cache-Control": "no-store, private",
         "X-Content-Type-Options": "nosniff",
     }
@@ -1325,6 +1465,12 @@ async def stream_drive_file_range(
         await stream_ctx.__aexit__(None, None, None)
         if owns_client:
             await client.aclose()
+        playback_metrics.record_range_response(
+            status_code=502,
+            had_range_header=bool(range_header),
+            open_latency_ms=open_ms,
+            errored=True,
+        )
         raise DriveUpstreamError("Google Drive returned an HTML page instead of a playable video stream.")
     out_headers["Content-Type"] = ct if ct else "application/octet-stream"
     for hdr in ("Content-Length", "Content-Range"):
@@ -1332,13 +1478,22 @@ async def stream_drive_file_range(
         if val:
             out_headers[hdr] = val
 
-    status_code = 206 if upstream_resp.status_code == 206 else 200
+    playback_metrics.record_range_response(
+        status_code=status_code,
+        had_range_header=bool(range_header),
+        open_latency_ms=open_ms,
+    )
 
     async def _chunk_iterator() -> AsyncIterator[bytes]:
         try:
             async for chunk in upstream_resp.aiter_bytes(chunk_size=chunk_size):
                 if chunk:
                     yield chunk
+        except (asyncio.CancelledError, GeneratorExit):
+            raise
+        except httpx.HTTPError:
+            # Cleanly terminate truncated mid-stream transfer so pooled keepalive connection resets safely
+            return
         finally:
             await stream_ctx.__aexit__(None, None, None)
             if owns_client:
@@ -1841,16 +1996,39 @@ async def _open_public_web_media_stream(
     *,
     range_header: str | None = None,
 ) -> tuple[Any, httpx.Response]:
-    """Open a streaming response for a public Drive file without buffering the body."""
+    """Open a streaming response for a public Drive file using cached resolved download URLs on seeks."""
     req_headers = dict(_PUBLIC_WEB_HEADERS)
     if range_header:
         req_headers["Range"] = range_header
+
+    # Fast path for seeks/subsequent Range chunks: hit previously resolved direct CDN stream URL directly
+    if range_header is not None:
+        cached = _public_web_resolved_url_cache.get(file_id)
+        if cached is not None:
+            cached_url, exp_mono = cached
+            if exp_mono > time.monotonic():
+                try:
+                    c_ctx = client.stream("GET", cached_url, headers=req_headers, follow_redirects=True)
+                    c_resp = await c_ctx.__aenter__()
+                    c_ct = (c_resp.headers.get("content-type") or "").lower()
+                    if (c_resp.status_code < 400 or c_resp.status_code == 416) and "text/html" not in c_ct:
+                        return c_ctx, c_resp
+                    try:
+                        await c_resp.aread()
+                    finally:
+                        await c_ctx.__aexit__(None, None, None)
+                except Exception:
+                    pass
+            _public_web_resolved_url_cache.pop(file_id, None)
 
     uc_url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
     ctx1 = client.stream("GET", uc_url, headers=req_headers, follow_redirects=True)
     resp1 = await ctx1.__aenter__()
     ct1 = (resp1.headers.get("content-type") or "").lower()
+    if resp1.status_code == 416:
+        return ctx1, resp1
     if resp1.status_code < 400 and "text/html" not in ct1:
+        _public_web_resolved_url_cache[file_id] = (str(resp1.url), time.monotonic() + 240.0)
         return ctx1, resp1
 
     # Inspect HTML or retry via legacy /uc virus-scan confirm token if not permission/CAPTCHA blocked
@@ -1867,7 +2045,10 @@ async def _open_public_web_media_stream(
     ctx2 = client.stream("GET", legacy_url, headers=req_headers, follow_redirects=True)
     resp2 = await ctx2.__aenter__()
     ct2 = (resp2.headers.get("content-type") or "").lower()
+    if resp2.status_code == 416:
+        return ctx2, resp2
     if resp2.status_code < 400 and "text/html" not in ct2:
+        _public_web_resolved_url_cache[file_id] = (str(resp2.url), time.monotonic() + 240.0)
         return ctx2, resp2
 
     body2 = ""
@@ -1906,6 +2087,8 @@ async def _open_public_web_media_stream(
     ctx3 = client.stream("GET", conf_url, headers=req_headers, follow_redirects=True)
     resp3 = await ctx3.__aenter__()
     ct3 = (resp3.headers.get("content-type") or "").lower()
+    if resp3.status_code == 416:
+        return ctx3, resp3
     if resp3.status_code >= 400 or "text/html" in ct3:
         body3 = ""
         try:
@@ -1914,6 +2097,7 @@ async def _open_public_web_media_stream(
             await ctx3.__aexit__(None, None, None)
         _check_public_web_response(resp3.status_code, str(resp3.url), body3, context="file")
         raise DriveUpstreamError("Google Drive did not return a playable media stream for this link.")
+    _public_web_resolved_url_cache[file_id] = (str(resp3.url), time.monotonic() + 240.0)
     return ctx3, resp3
 
 
@@ -1923,8 +2107,7 @@ async def _probe_public_drive_file_web(
     http_client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
     """Probe filename, size, Range support, and playability for a publicly shared Drive file without an API key."""
-    owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=10.0), follow_redirects=True)
+    client, owns_client = _acquire_drive_stream_client(http_client)
     try:
         file_name = "Google Drive Video"
         view_url = f"https://drive.google.com/file/d/{file_id}/view"
@@ -2035,8 +2218,7 @@ async def _fetch_public_drive_small_text_web(
     max_bytes: int = 1024 * 1024,
     http_client: httpx.AsyncClient | None = None,
 ) -> tuple[str, str]:
-    owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=20.0, follow_redirects=True)
+    client, owns_client = _acquire_drive_stream_client(http_client)
     try:
         ctx, resp = await _open_public_web_media_stream(client, file_id, range_header=f"bytes=0-{max_bytes - 1}")
         try:
@@ -2054,6 +2236,9 @@ _STREAM_CLIENT_POOL: dict[int, httpx.AsyncClient] = {}
 
 async def close_drive_stream_clients() -> None:
     """Close pooled HTTP streaming clients during application shutdown."""
+    _public_web_resolved_url_cache.clear()
+    _public_probe_cache.clear()
+    _inflight_probes.clear()
     clients = list(_STREAM_CLIENT_POOL.values())
     _STREAM_CLIENT_POOL.clear()
     for client in clients:
@@ -2077,23 +2262,24 @@ def _acquire_drive_stream_client(http_client: httpx.AsyncClient | None) -> tuple
         if pooled is not None and not pooled.is_closed:
             return pooled, False
         pooled = httpx.AsyncClient(
-            timeout=httpx.Timeout(60.0, connect=15.0),
+            timeout=httpx.Timeout(45.0, connect=10.0),
             follow_redirects=True,
-            limits=httpx.Limits(max_keepalive_connections=20, max_connections=64),
+            limits=httpx.Limits(max_keepalive_connections=32, max_connections=100),
         )
         _STREAM_CLIENT_POOL[loop_id] = pooled
         return pooled, False
-    return httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=15.0), follow_redirects=True), True
+    return httpx.AsyncClient(timeout=httpx.Timeout(45.0, connect=10.0), follow_redirects=True), True
 
 
 async def _stream_public_drive_file_web_range(
     *,
     file_id: str,
     range_header: str | None = None,
-    chunk_size: int = 262144,
+    chunk_size: int = _STREAM_CHUNK_BYTES,
     http_client: httpx.AsyncClient | None = None,
 ) -> tuple[int, dict[str, str], AsyncIterator[bytes]]:
     client, owns_client = _acquire_drive_stream_client(http_client)
+    open_t0 = time.monotonic()
     try:
         stream_ctx, upstream_resp = await _open_public_web_media_stream(
             client, file_id, range_header=range_header
@@ -2101,10 +2287,41 @@ async def _stream_public_drive_file_web_range(
     except Exception:
         if owns_client:
             await client.aclose()
+        playback_metrics.record_range_response(
+            status_code=502,
+            had_range_header=bool(range_header),
+            open_latency_ms=(time.monotonic() - open_t0) * 1000.0,
+            errored=True,
+        )
         raise
 
+    open_ms = (time.monotonic() - open_t0) * 1000.0
+    if upstream_resp.status_code == 416:
+        try:
+            await upstream_resp.aread()
+            err_416_headers: dict[str, str] = {
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "no-store, private",
+                "X-Content-Type-Options": "nosniff",
+            }
+            cr_416 = upstream_resp.headers.get("content-range")
+            if cr_416:
+                err_416_headers["Content-Range"] = cr_416
+        finally:
+            await stream_ctx.__aexit__(None, None, None)
+            if owns_client:
+                await client.aclose()
+        playback_metrics.record_range_response(
+            status_code=416,
+            had_range_header=bool(range_header),
+            open_latency_ms=open_ms,
+        )
+        return 416, err_416_headers, _empty_byte_iterator()
+
+    status_code = 206 if upstream_resp.status_code == 206 else 200
+    accept_ranges = "none" if (range_header and status_code == 200) else "bytes"
     out_headers: dict[str, str] = {
-        "Accept-Ranges": "bytes",
+        "Accept-Ranges": accept_ranges,
         "Cache-Control": "no-store, private",
         "X-Content-Type-Options": "nosniff",
     }
@@ -2113,6 +2330,13 @@ async def _stream_public_drive_file_web_range(
         await stream_ctx.__aexit__(None, None, None)
         if owns_client:
             await client.aclose()
+        _public_web_resolved_url_cache.pop(file_id, None)
+        playback_metrics.record_range_response(
+            status_code=502,
+            had_range_header=bool(range_header),
+            open_latency_ms=open_ms,
+            errored=True,
+        )
         raise DriveUpstreamError("Google Drive returned an HTML page instead of a playable video stream.")
     out_headers["Content-Type"] = ct if ct else "application/octet-stream"
     for hdr in ("Content-Length", "Content-Range"):
@@ -2120,13 +2344,21 @@ async def _stream_public_drive_file_web_range(
         if val:
             out_headers[hdr] = val
 
-    status_code = 206 if upstream_resp.status_code == 206 else 200
+    playback_metrics.record_range_response(
+        status_code=status_code,
+        had_range_header=bool(range_header),
+        open_latency_ms=open_ms,
+    )
 
     async def _public_chunk_iterator() -> AsyncIterator[bytes]:
         try:
             async for chunk in upstream_resp.aiter_bytes(chunk_size=chunk_size):
                 if chunk:
                     yield chunk
+        except (asyncio.CancelledError, GeneratorExit):
+            raise
+        except httpx.HTTPError:
+            return
         finally:
             await stream_ctx.__aexit__(None, None, None)
             if owns_client:

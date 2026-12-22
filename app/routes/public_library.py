@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
+
+from app.services.playback_metrics import playback_metrics
 
 from app.repositories import (
     DuplicateResourceError,
@@ -101,6 +104,17 @@ def build_public_library_router(
     extract_client_ip_fn: Callable[[Request], str],
 ) -> APIRouter:
     router = APIRouter(tags=["Public Drive Library"])
+    # Short-TTL cache keyed by (id(mongo_db), item_id) -> (driveFileId, totalSize, mimeType, collectionId, expiresMono)
+    _stream_item_cache: dict[tuple[int, str], tuple[str, int, str, str, float]] = {}
+
+    def _evict_item_cache(item_id: str | None = None, *, collection_id: str | None = None) -> None:
+        if item_id:
+            for k in [k for k in _stream_item_cache if k[1] == item_id]:
+                _stream_item_cache.pop(k, None)
+        if collection_id:
+            for k, v in list(_stream_item_cache.items()):
+                if v[3] == collection_id:
+                    _stream_item_cache.pop(k, None)
 
     def _check_write_limit(request: Request, user: dict[str, Any]) -> None:
         if write_rate_limiter is None:
@@ -245,6 +259,7 @@ def build_public_library_router(
         saved_items = await item_repo.sync_collection_items(
             col_doc["_id"], indexed.get("items") or []
         )
+        _evict_item_cache(collection_id=str(col_doc["_id"]))
         cover_id = _pick_cover_item_id(saved_items)
         if cover_id is not None:
             col_doc = (
@@ -354,6 +369,7 @@ def build_public_library_router(
         saved_items = await item_repo.sync_collection_items(
             col_doc["_id"], indexed.get("items") or []
         )
+        _evict_item_cache(collection_id=str(col_doc["_id"]))
         cover_id = _pick_cover_item_id(saved_items)
         updated = await col_repo.update_sync_result(
             col_doc["_id"],
@@ -417,6 +433,7 @@ def build_public_library_router(
             )
 
         deleted_items = await item_repo.delete_by_collection(collection_id)
+        _evict_item_cache(collection_id=str(col_doc["_id"]))
         await report_repo.delete_by_collection(collection_id)
         await col_repo.delete_collection(collection_id)
         return {
@@ -483,6 +500,7 @@ def build_public_library_router(
             probed = await probe_public_drive_item(drive_file_id=item_doc["driveFileId"])
         except (PublicDriveAccessError, PublicDriveNotFoundError) as exc:
             await item_repo.mark_availability(item_id, available=False)
+            _evict_item_cache(item_id)
             raise HTTPException(status_code=exc.status_code, detail=sanitize_public_drive_error_message(exc)) from exc
         except Exception as exc:
             raise _translate_error(exc) from exc
@@ -497,6 +515,7 @@ def build_public_library_router(
             )
             or item_doc
         )
+        _evict_item_cache(item_id)
         grant = sign_public_stream_grant(
             item_id=str(updated_item["_id"]),
             user_id=str(user["mongoId"]),
@@ -515,6 +534,62 @@ def build_public_library_router(
             ),
         }
 
+    async def _resolve_stream_item(item_id: str, mongo_db: Any) -> tuple[str, int, str]:
+        cache_key = (id(mongo_db), item_id)
+        cached = _stream_item_cache.get(cache_key)
+        now_m = time.monotonic()
+        if cached and cached[4] > now_m:
+            return cached[0], cached[1], cached[2]
+
+        item_repo = PublicDriveItemRepository(mongo_db)
+        item_doc = await item_repo.get_by_id(item_id)
+        if not item_doc or item_doc.get("category") != "video":
+            raise HTTPException(status_code=404, detail="Video stream not found.")
+        if not bool(item_doc.get("available", True)):
+            raise HTTPException(
+                status_code=403,
+                detail="This file is currently unavailable or no longer publicly shared.",
+            )
+        drive_file_id = str(item_doc["driveFileId"])
+        total_size = int(item_doc.get("size") or 0)
+        mime_type = str(item_doc.get("mimeType") or "video/mp4")
+        if len(_stream_item_cache) > 1000:
+            _stream_item_cache.clear()
+        _stream_item_cache[cache_key] = (
+            drive_file_id,
+            total_size,
+            mime_type,
+            str(item_doc.get("collectionId") or ""),
+            now_m + 20.0,
+        )
+        return drive_file_id, total_size, mime_type
+
+    @router.head("/api/public-library/items/{item_id}/stream")
+    async def head_public_library_item(
+        item_id: str,
+        request: Request,
+        pb: Optional[str] = Query(default=None),
+        authorization: Optional[str] = Header(default=None),
+    ):
+        mongo_db = _require_mongo(get_mongo_db_fn)
+        caller_uid = await _authorize_media_access(
+            item_id=item_id,
+            pb=pb,
+            authorization=authorization,
+            mongo_db=mongo_db,
+        )
+        _check_read_limit(request, caller_uid)
+        _, total_size, mime_type = await _resolve_stream_item(item_id, mongo_db)
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Content-Type": mime_type,
+            "Cache-Control": "no-store, private",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if total_size > 0:
+            headers["Content-Length"] = str(total_size)
+        return Response(status_code=200, headers=headers)
+
     @router.get("/api/public-library/items/{item_id}/stream")
     async def stream_public_library_item(
         item_id: str,
@@ -530,38 +605,39 @@ def build_public_library_router(
             mongo_db=mongo_db,
         )
         _check_read_limit(request, caller_uid)
-
-        item_repo = PublicDriveItemRepository(mongo_db)
-        item_doc = await item_repo.get_by_id(item_id)
-        if not item_doc or item_doc.get("category") != "video":
-            raise HTTPException(status_code=404, detail="Video stream not found.")
-        if not bool(item_doc.get("available", True)):
-            raise HTTPException(
-                status_code=403,
-                detail="This file is currently unavailable or no longer publicly shared.",
-            )
+        drive_file_id, total_size, _ = await _resolve_stream_item(item_id, mongo_db)
 
         range_header = request.headers.get("range")
-        total_size = int(item_doc.get("size") or 0)
         forwarded_range: Optional[str] = None
         if range_header:
             try:
-                start, end = parse_and_validate_http_range(range_header, total_size)
+                parsed = parse_and_validate_http_range(range_header, total_size)
+                if parsed is None:
+                    raise DriveValidationError("Empty or invalid Range.")
+                start, end = parsed
                 forwarded_range = f"bytes={start}-{end}"
             except DriveValidationError as exc:
-                headers = {"Content-Range": f"bytes */{total_size}"} if total_size > 0 else {}
+                playback_metrics.record_range_response(
+                    status_code=416,
+                    had_range_header=True,
+                )
+                headers = {
+                    "Accept-Ranges": "bytes",
+                    **({"Content-Range": f"bytes */{total_size}"} if total_size > 0 else {}),
+                }
                 raise HTTPException(status_code=416, detail=str(exc), headers=headers) from exc
 
         try:
             status_code, out_headers, byte_iter = await stream_public_drive_item(
-                drive_file_id=item_doc["driveFileId"],
+                drive_file_id=drive_file_id,
                 range_header=forwarded_range,
             )
             return StreamingResponse(byte_iter, status_code=status_code, headers=out_headers)
         except HTTPException:
             raise
         except (PublicDriveAccessError, PublicDriveNotFoundError) as exc:
-            await item_repo.mark_availability(item_id, available=False)
+            await PublicDriveItemRepository(mongo_db).mark_availability(item_id, available=False)
+            _evict_item_cache(item_id)
             raise HTTPException(status_code=exc.status_code, detail=sanitize_public_drive_error_message(exc)) from exc
         except Exception as exc:
             raise _translate_error(exc) from exc
@@ -634,6 +710,7 @@ def build_public_library_router(
         removed_collection = False
         if req.removeCollection and updated.get("collectionId"):
             col_id = str(updated["collectionId"])
+            _evict_item_cache(collection_id=col_id)
             await item_repo.delete_by_collection(col_id)
             deleted = await col_repo.delete_collection(col_id)
             removed_collection = deleted is not None
