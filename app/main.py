@@ -216,6 +216,12 @@ async def lifespan(fastapi_app: FastAPI):
             logger.warning("Unable to inspect MongoDB 'users' collection during startup: %s", exc)
     if email_cfg.ok:
         logger.info("OTP email delivery validated (provider=%s).", email_cfg.provider)
+    elif _is_production_runtime() and not is_registration_enabled():
+        logger.info(
+            "OTP email provider setup deferred while registration is locked (provider=%s, code=%s).",
+            email_cfg.provider,
+            email_cfg.code,
+        )
     else:
         logger.info(
             "OTP email provider setup incomplete in non-production mode (provider=%s, code=%s).",
@@ -328,6 +334,13 @@ def _require_production_email_config():
     if _is_production_runtime():
         cfg = validate_email_provider_config(require_strict_resend=True)
         if not cfg.ok:
+            if not is_registration_enabled():
+                logger.warning(
+                    "Deferring strict production email validation while REGISTRATION_ENABLED=false (provider=%s, code=%s).",
+                    cfg.provider,
+                    cfg.code or "EMAIL_PROVIDER_NOT_CONFIGURED",
+                )
+                return cfg
             raise RuntimeError(
                 cfg.message
                 or f"Production email delivery configuration is invalid ({cfg.code or 'EMAIL_PROVIDER_NOT_CONFIGURED'})."

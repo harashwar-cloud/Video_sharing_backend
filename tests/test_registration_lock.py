@@ -421,3 +421,61 @@ def test_registration_can_be_re_enabled_with_config_true(lock_env, monkeypatch):
     assert g_ok.status_code == 200
     assert g_ok.json()["isNewUser"] is True
     assert len(mock_mongo_db["users"].docs) == 2
+
+
+def test_production_startup_defers_email_check_only_when_locked_and_keeps_otp_secret_mandatory(
+    tmp_path, monkeypatch
+):
+    import app.database as db_mod
+    import app.main as main_mod
+
+    db_file = tmp_path / "prod_locked_boot.db"
+    monkeypatch.delenv("REGISTRATION_ENABLED", raising=False)
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file}")
+    monkeypatch.setenv("JWT_SECRET", "prod-locked-jwt-secret-key-at-least-32-chars")
+    monkeypatch.setenv("OTP_HASH_SECRET", "prod-locked-otp-secret-key-at-least-32-chars")
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "movbee.official@gmail.com")
+    monkeypatch.delenv("RESEND_API_KEY", raising=False)
+    monkeypatch.delenv("EMAIL_PROVIDER", raising=False)
+    monkeypatch.delenv("VERCEL", raising=False)
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    monkeypatch.setattr(main_mod, "JWT_SECRET", "prod-locked-jwt-secret-key-at-least-32-chars")
+    monkeypatch.setattr(db_mod, "connect_to_mongo", lambda: db_mod.asyncio.sleep(0, result=False))
+    monkeypatch.setattr(main_mod, "connect_to_mongo", lambda: db_mod.asyncio.sleep(0, result=False))
+
+    # 1. With REGISTRATION_ENABLED unset/false, Render boots cleanly even without Resend domain/key
+    with TestClient(main_mod.app) as client:
+        h = client.get("/health")
+        assert h.status_code == 200
+        assert h.json()["registrationEnabled"] is False
+        st = client.get("/api/auth/registration-status")
+        assert st.status_code == 200 and st.json()["registrationEnabled"] is False
+        reg = client.post(
+            "/api/auth/register",
+            json={
+                "fullName": "Prod Lock",
+                "username": "prod_lock_user",
+                "email": "prod.lock@example.com",
+                "password": "StrongPassword!1",
+                "confirmPassword": "StrongPassword!1",
+            },
+        )
+        assert reg.status_code == 503
+        assert reg.json()["code"] == "REGISTRATION_DISABLED"
+
+    # 2. OTP_HASH_SECRET remains mandatory in production even while locked
+    monkeypatch.delenv("OTP_HASH_SECRET", raising=False)
+    with pytest.raises(RuntimeError, match="OTP_HASH_SECRET"):
+        with TestClient(main_mod.app):
+            pass
+
+    # 3. Enabling REGISTRATION_ENABLED=true still enforces strict email validation on production boot
+    monkeypatch.setenv("OTP_HASH_SECRET", "prod-locked-otp-secret-key-at-least-32-chars")
+    monkeypatch.setenv("REGISTRATION_ENABLED", "true")
+    monkeypatch.setenv("EMAIL_PROVIDER", "resend")
+    monkeypatch.setenv("RESEND_API_KEY", "re_prod_secret_123456")
+    with pytest.raises(RuntimeError, match="gmail.com"):
+        with TestClient(main_mod.app):
+            pass

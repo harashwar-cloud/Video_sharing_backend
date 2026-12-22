@@ -678,6 +678,7 @@ def test_production_startup_strict_resend_validation(tmp_path, monkeypatch):
     monkeypatch.setenv("JWT_SECRET", "prod-jwt-secret-key-at-least-32-chars-long")
     monkeypatch.setenv("OTP_HASH_SECRET", "dedicated-prod-otp-hmac-secret-999999")
     monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("REGISTRATION_ENABLED", "true")
     monkeypatch.delenv("RENDER", raising=False)
     monkeypatch.delenv("VERCEL_ENV", raising=False)
     monkeypatch.delenv("K_SERVICE", raising=False)
