@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from bson import ObjectId
 from pymongo import ASCENDING, DESCENDING, ReturnDocument
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, WriteError
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
@@ -203,6 +203,23 @@ class InMemoryAsyncCollection:
                 if tuple(existing.get(f) for f in fields) == vals:
                     raise DuplicateKeyError(f"E11000 duplicate key on {fields}")
 
+    @staticmethod
+    def _check_operator_conflicts(update: dict[str, Any]) -> None:
+        operator_keys: list[set[str]] = []
+        for op in ("$set", "$setOnInsert", "$inc"):
+            payload = update.get(op)
+            if isinstance(payload, dict) and payload:
+                operator_keys.append(set(payload.keys()))
+        for i, keys_a in enumerate(operator_keys):
+            for keys_b in operator_keys[i + 1 :]:
+                for ka in keys_a:
+                    for kb in keys_b:
+                        if ka == kb or ka.startswith(f"{kb}.") or kb.startswith(f"{ka}."):
+                            raise WriteError(
+                                f"Updating the path '{ka}' would create a conflict at '{kb}'",
+                                code=40,
+                            )
+
     async def insert_one(self, doc: dict[str, Any]) -> _InsertResult:
         stored = copy.deepcopy(doc)
         stored.setdefault("_id", ObjectId())
@@ -240,6 +257,7 @@ class InMemoryAsyncCollection:
         upsert: bool = False,
         return_document: Any = ReturnDocument.AFTER,
     ) -> dict[str, Any] | None:
+        self._check_operator_conflicts(update)
         for idx, doc in enumerate(self.docs):
             if _matches_filter(doc, query):
                 before = copy.deepcopy(doc)
@@ -269,6 +287,7 @@ class InMemoryAsyncCollection:
         return copy.deepcopy(new_doc if return_document == ReturnDocument.AFTER else None)
 
     async def update_one(self, query: dict[str, Any], update: dict[str, Any]) -> _UpdateResult:
+        self._check_operator_conflicts(update)
         for idx, doc in enumerate(self.docs):
             if _matches_filter(doc, query):
                 updated = copy.deepcopy(doc)
@@ -283,6 +302,7 @@ class InMemoryAsyncCollection:
         return _UpdateResult(0, 0)
 
     async def update_many(self, query: dict[str, Any], update: dict[str, Any]) -> _UpdateResult:
+        self._check_operator_conflicts(update)
         matched = 0
         modified = 0
         for idx, doc in enumerate(self.docs):
@@ -700,3 +720,97 @@ async def test_ensure_mongo_connected_cooldown_and_recovery(monkeypatch):
     # Already connected fast-path does not trigger another connect
     assert await db_mod.ensure_mongo_connected() is True
     assert attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_room_membership_upsert_has_no_mongo_operator_conflict():
+    db = make_mock_db()
+    # Confirm our mock enforces MongoDB WriteError(code=40) on $set / $setOnInsert overlap
+    with pytest.raises(WriteError) as conflict_exc:
+        await db["room_memberships"].find_one_and_update(
+            {"roomCode": "CONFL1", "username": "u1"},
+            {"$set": {"chatMuted": False}, "$setOnInsert": {"chatMuted": False}},
+            upsert=True,
+        )
+    assert conflict_exc.value.code == 40
+
+    user_repo = UserRepository(db)
+    room_repo = RoomRepository(db)
+    mem_repo = RoomMembershipRepository(db)
+
+    creator = await user_repo.create_user(username="host_user", email="host@example.com")
+    viewer = await user_repo.create_user(username="viewer_user", email="viewer@example.com")
+    room = await room_repo.create_room(
+        code="UPST01",
+        name="Upsert Check",
+        creator_id=creator["_id"],
+        creator_username="host_user",
+    )
+
+    # 1. Creator initialization with room_role=ROOM_ADMIN and ensure_role=True
+    creator_mem = await mem_repo.upsert_membership(
+        room_id=room["_id"],
+        room_code=room["code"],
+        user_id=creator["_id"],
+        username=creator["username"],
+        room_role="ROOM_ADMIN",
+        ensure_role=True,
+    )
+    assert creator_mem is not None
+    assert creator_mem["roomRole"] == "ROOM_ADMIN"
+    assert creator_mem["permissionLevel"] == "FULL_ACCESS"
+    assert creator_mem["canManageParticipants"] is True
+    assert creator_mem["chatMuted"] is False
+
+    # 2. Viewer join (ensure_role=False) + mute preservation + upgrade to ROOM_ADMIN (ensure_role=True)
+    viewer_mem = await mem_repo.upsert_membership(
+        room_id=room["_id"],
+        room_code=room["code"],
+        user_id=viewer["_id"],
+        username=viewer["username"],
+        room_role="ROOM_VIEWER",
+        ensure_role=False,
+    )
+    assert viewer_mem["roomRole"] == "ROOM_VIEWER"
+    assert viewer_mem["chatMuted"] is False
+
+    await mem_repo.set_chat_muted(
+        room_code=room["code"],
+        target_username=viewer["username"],
+        muted=True,
+        moderated_by=creator["username"],
+    )
+    rejoined_viewer = await mem_repo.upsert_membership(
+        room_id=room["_id"],
+        room_code=room["code"],
+        user_id=viewer["_id"],
+        username=viewer["username"],
+        room_role="ROOM_VIEWER",
+        ensure_role=False,
+    )
+    assert rejoined_viewer["chatMuted"] is True
+
+    promoted = await mem_repo.upsert_membership(
+        room_id=room["_id"],
+        room_code=room["code"],
+        user_id=viewer["_id"],
+        username=viewer["username"],
+        room_role="ROOM_ADMIN",
+        ensure_role=True,
+    )
+    assert promoted["roomRole"] == "ROOM_ADMIN"
+    assert promoted["canManageParticipants"] is True
+    assert promoted["chatMuted"] is False
+
+    # 3. ensure_role=True with ROOM_VIEWER on fresh insert sets chatMuted=False cleanly
+    other = await user_repo.create_user(username="viewer_two", email="v2@example.com")
+    viewer_two_mem = await mem_repo.upsert_membership(
+        room_id=room["_id"],
+        room_code=room["code"],
+        user_id=other["_id"],
+        username=other["username"],
+        room_role="ROOM_VIEWER",
+        ensure_role=True,
+    )
+    assert viewer_two_mem["roomRole"] == "ROOM_VIEWER"
+    assert viewer_two_mem["chatMuted"] is False

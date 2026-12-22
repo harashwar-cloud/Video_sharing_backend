@@ -145,7 +145,6 @@ class RoomMembershipRepository:
             "username": username,
             "locationSharingEnabled": False,
             "connectionStatus": "OFFLINE",
-            "chatMuted": False,
             "joinedAt": now,
         }
         if ensure_role:
@@ -156,12 +155,19 @@ class RoomMembershipRepository:
             set_fields["canManageParticipants"] = is_admin_role
             if is_admin_role:
                 set_fields["chatMuted"] = False
+            else:
+                set_on_insert["chatMuted"] = False
         else:
             set_on_insert["roomRole"] = norm_role
             set_on_insert["permissionLevel"] = (
                 PERMISSION_FULL_ACCESS if is_admin_role else PERMISSION_STANDARD
             )
             set_on_insert["canManageParticipants"] = is_admin_role
+            set_on_insert["chatMuted"] = False
+
+        # MongoDB raises WriteError (code 40) if any path appears in both $set and $setOnInsert.
+        for conflicting_key in set_fields:
+            set_on_insert.pop(conflicting_key, None)
 
         for attempt in range(2):
             try:

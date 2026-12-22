@@ -3039,7 +3039,16 @@ async def create_room(req: RoomRequest, user: dict = Depends(get_current_user)):
             ensure_role=True,
         )
     except Exception as exc:
-        logger.error("Failed to create creator membership for room %s; rolling back room", room_doc["code"])
+        safe_detail = str(exc)[:240]
+        if "mongodb" in safe_detail.lower() or "://" in safe_detail:
+            safe_detail = "database operation error"
+        logger.error(
+            "Failed to create creator membership for room %s (%s, code=%s: %s); rolling back room",
+            room_doc["code"],
+            type(exc).__name__,
+            getattr(exc, "code", "n/a"),
+            safe_detail,
+        )
         try:
             await room_repo.delete_by_id(room_doc["_id"])
         except Exception as rollback_exc:
