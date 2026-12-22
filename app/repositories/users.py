@@ -243,6 +243,30 @@ class UserRepository:
             return_document=ReturnDocument.AFTER,
         )
 
+    async def update_pending_email(
+        self,
+        user_id: str | ObjectId,
+        *,
+        new_email: str,
+    ) -> dict[str, Any] | None:
+        """Update the email address on an unverified, inactive local registration safely."""
+        oid = parse_object_id(user_id)
+        norm_email = (new_email or "").strip().lower()
+        now = utc_now()
+        try:
+            return await self.collection.find_one_and_update(
+                {
+                    "_id": oid,
+                    "emailVerified": False,
+                    "active": False,
+                    "authProvider": {"$ne": "google"},
+                },
+                {"$set": {"email": norm_email, "updatedAt": now}},
+                return_document=ReturnDocument.AFTER,
+            )
+        except DuplicateKeyError as exc:
+            raise DuplicateResourceError("Email is already registered!") from exc
+
     async def request_admin_access(self, user_id: str | ObjectId) -> dict[str, Any] | None:
         """Record a pending Admin access request for a non-admin user without elevating role."""
         oid = parse_object_id(user_id)

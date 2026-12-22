@@ -57,6 +57,7 @@ from .repositories import (
     GoogleDriveConnectionRepository,
     GoogleDriveFileCacheRepository,
     InvalidIdentifierError,
+    OtpRepository,
     PERMISSION_FULL_ACCESS,
     PERMISSION_STANDARD,
     PermissionAuditRepository,
@@ -73,11 +74,29 @@ from .repositories import (
     normalize_email,
     utc_now,
 )
+from .routes.otp import (
+    OtpSendRequest,
+    build_otp_router,
+    execute_otp_resend,
+    execute_otp_verify,
+)
 from .services.email_service import (
     EmailConfigurationError,
     EmailDeliveryError,
     send_verification_pin_email,
 )
+from .services.otp import (
+    OTP_PURPOSE_EMAIL_VERIFICATION,
+    OtpRateLimitException,
+    OtpService,
+    mask_email,
+    reset_otp_verify_limiters,
+    resolve_otp_secret,
+    validate_email_provider_config,
+    validate_production_otp_secret,
+)
+
+_REAL_SEND_VERIFICATION_PIN_EMAIL = send_verification_pin_email
 from .services.google_auth_service import (
     GoogleAuthConfigurationError,
     GoogleTokenInvalidError,
@@ -154,6 +173,8 @@ def _platform_tmp_subdir(name: str) -> str:
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI):
     _require_production_jwt_secret()
+    _require_production_otp_secret()
+    email_cfg = _require_production_email_config()
     if get_bridge_mode() == "eager" and not _is_vercel_runtime():
         await browser_control_plane.start_worker_bridge()
     else:
@@ -188,6 +209,14 @@ async def lifespan(fastapi_app: FastAPI):
                 )
         except Exception as exc:
             logger.warning("Unable to inspect MongoDB 'users' collection during startup: %s", exc)
+    if email_cfg.ok:
+        logger.info("OTP email delivery validated (provider=%s).", email_cfg.provider)
+    else:
+        logger.info(
+            "OTP email provider setup incomplete in non-production mode (provider=%s, code=%s).",
+            email_cfg.provider,
+            email_cfg.code,
+        )
     try:
         yield
     finally:
@@ -281,6 +310,23 @@ def _require_production_jwt_secret() -> None:
         raise RuntimeError("A strong custom JWT_SECRET (>=32 chars) must be configured in production.")
 
 
+def _require_production_otp_secret() -> None:
+    if _is_production_runtime():
+        validate_production_otp_secret()
+
+
+def _require_production_email_config():
+    if _is_production_runtime():
+        cfg = validate_email_provider_config(require_strict_resend=True)
+        if not cfg.ok:
+            raise RuntimeError(
+                cfg.message
+                or f"Production email delivery configuration is invalid ({cfg.code or 'EMAIL_PROVIDER_NOT_CONFIGURED'})."
+            )
+        return cfg
+    return validate_email_provider_config(require_strict_resend=False)
+
+
 def _is_https_request(request: Request) -> bool:
     fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[-1].strip().lower()
     return fwd_proto == "https" or request.url.scheme == "https"
@@ -333,6 +379,50 @@ def verify_jwt(token: str) -> str:
         raise ValueError(f"Token verification failed: {e}")
 
 
+def _sign_scoped_token(payload_fields: dict[str, Any], *, purpose: str, ttl_seconds: int) -> str:
+    now = int(time.time())
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {
+        **payload_fields,
+        "purpose": purpose,
+        "iat": now,
+        "exp": now + int(ttl_seconds),
+    }
+    header_encoded = base64url_encode(json.dumps(header).encode("utf-8"))
+    payload_encoded = base64url_encode(json.dumps(payload).encode("utf-8"))
+    signature_base = f"{header_encoded}.{payload_encoded}".encode("utf-8")
+    signature = hmac.new(SECRET_KEY, signature_base, hashlib.sha256).digest()
+    return f"{header_encoded}.{payload_encoded}.{base64url_encode(signature)}"
+
+
+def _verify_scoped_token(
+    token: str,
+    *,
+    expected_purpose: str,
+    expired_message: str,
+    invalid_message: str,
+) -> dict:
+    try:
+        parts = (token or "").split(".")
+        if len(parts) != 3:
+            raise ValueError(invalid_message)
+        header_encoded, payload_encoded, signature_encoded = parts
+        signature_base = f"{header_encoded}.{payload_encoded}".encode("utf-8")
+        expected_signature = hmac.new(SECRET_KEY, signature_base, hashlib.sha256).digest()
+        if not hmac.compare_digest(signature_encoded, base64url_encode(expected_signature)):
+            raise ValueError(invalid_message)
+        payload = json.loads(base64url_decode(payload_encoded).decode("utf-8"))
+        if payload.get("purpose") != expected_purpose:
+            raise ValueError(invalid_message)
+        if payload.get("exp", 0) < time.time():
+            raise ValueError(expired_message)
+        return payload
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(invalid_message) from exc
+
+
 def create_google_link_token(
     *,
     user_id: str,
@@ -341,45 +431,41 @@ def create_google_link_token(
     display_name: str = "",
     account_type: Optional[str] = None,
 ) -> str:
-    header = {"alg": "HS256", "typ": "JWT"}
-    payload = {
-        "purpose": "google_account_link",
+    payload: dict[str, Any] = {
         "uid": user_id,
         "sub": google_sub,
         "email": email,
         "name": display_name,
-        "iat": int(time.time()),
-        "exp": int(time.time()) + 300,
     }
     if account_type in {"VIEWER", "ADMIN"}:
         payload["accountType"] = account_type
-    header_encoded = base64url_encode(json.dumps(header).encode("utf-8"))
-    payload_encoded = base64url_encode(json.dumps(payload).encode("utf-8"))
-    signature_base = f"{header_encoded}.{payload_encoded}".encode("utf-8")
-    signature = hmac.new(SECRET_KEY, signature_base, hashlib.sha256).digest()
-    return f"{header_encoded}.{payload_encoded}.{base64url_encode(signature)}"
+    return _sign_scoped_token(payload, purpose="google_account_link", ttl_seconds=300)
 
 
 def verify_google_link_token(token: str) -> dict:
-    try:
-        parts = token.split(".")
-        if len(parts) != 3:
-            raise ValueError("Invalid link token")
-        header_encoded, payload_encoded, signature_encoded = parts
-        signature_base = f"{header_encoded}.{payload_encoded}".encode("utf-8")
-        expected_signature = hmac.new(SECRET_KEY, signature_base, hashlib.sha256).digest()
-        if not hmac.compare_digest(signature_encoded, base64url_encode(expected_signature)):
-            raise ValueError("Invalid link token signature")
-        payload = json.loads(base64url_decode(payload_encoded).decode("utf-8"))
-        if payload.get("purpose") != "google_account_link":
-            raise ValueError("Invalid link token purpose")
-        if payload.get("exp", 0) < time.time():
-            raise ValueError("Account linking session expired. Please click Continue with Google again.")
-        return payload
-    except ValueError:
-        raise
-    except Exception as exc:
-        raise ValueError("Invalid or expired account linking session.") from exc
+    return _verify_scoped_token(
+        token,
+        expected_purpose="google_account_link",
+        expired_message="Account linking session expired. Please click Continue with Google again.",
+        invalid_message="Invalid or expired account linking session.",
+    )
+
+
+def create_pending_registration_token(*, user_id: str, email: str) -> str:
+    return _sign_scoped_token(
+        {"uid": str(user_id), "email": normalize_email(email)},
+        purpose="pending_email_registration",
+        ttl_seconds=1800,
+    )
+
+
+def verify_pending_registration_token(token: str) -> dict:
+    return _verify_scoped_token(
+        token,
+        expected_purpose="pending_email_registration",
+        expired_message="Pending registration session expired. Please submit your registration again.",
+        invalid_message="Invalid pending registration session.",
+    )
 
 # Database context manager and session config
 from contextlib import contextmanager
@@ -866,6 +952,7 @@ def reset_security_rate_limiters() -> None:
         _room_join_rate_limiter,
     ):
         lim._buckets.clear()
+    reset_otp_verify_limiters()
 
 
 def _extract_client_ip(request: Request) -> str:
@@ -1443,26 +1530,56 @@ def _build_existing_email_register_response(existing: dict[str, Any], norm_email
     )
 
 
-@app.post("/api/auth/register")
-async def register(req: RegisterRequest, request: Request):
+def _build_otp_service(mongo_db: Any) -> OtpService:
+    sender = None
+    if send_verification_pin_email is not _REAL_SEND_VERIFICATION_PIN_EMAIL:
+        async def _send_email(**kwargs):
+            return await send_verification_pin_email(**kwargs)
+
+        sender = _send_email
+
+    return OtpService(
+        mongo_db,
+        email_sender=sender,
+        secret=resolve_otp_secret(),
+    )
+
+
+async def _register_pending_account_with_otp(
+    req: RegisterRequest | OtpSendRequest,
+    request: Request,
+) -> JSONResponse | dict[str, Any]:
     try:
         clean_username, norm_email, clean_full_name = _validate_registration_inputs(
-            req.username,
+            req.username or "",
             req.email,
-            req.password,
-            req.confirmPassword,
+            req.password or "",
+            req.confirmPassword or "",
             req.fullName,
         )
         requested_type = _normalize_account_type(req.accountType)
     except ValueError as exc:
-        return JSONResponse(status_code=400, content={"message": str(exc)})
+        return JSONResponse(status_code=400, content={"success": False, "code": "INVALID_INPUT", "message": str(exc)})
 
     mongo_db = get_mongo_database()
     if mongo_db is None:
         raise HTTPException(status_code=503, detail="Database is unavailable")
 
+    if send_verification_pin_email is _REAL_SEND_VERIFICATION_PIN_EMAIL:
+        provider_check = validate_email_provider_config(require_strict_resend=_is_production_runtime())
+        if not provider_check.ok:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "success": False,
+                    "code": provider_check.code or "EMAIL_PROVIDER_NOT_CONFIGURED",
+                    "action": "GOOGLE_SIGN_IN",
+                    "message": provider_check.message or "Email verification delivery is not configured.",
+                },
+            )
+
     repo = UserRepository(mongo_db)
-    ver_repo = EmailVerificationRepository(mongo_db)
+    otp_service = _build_otp_service(mongo_db)
     client_ip = _extract_client_ip(request)
 
     by_username = await repo.get_by_username(clean_username)
@@ -1477,37 +1594,63 @@ async def register(req: RegisterRequest, request: Request):
         and (by_username.get("authProvider") or "local") == "local"
     )
 
-    if not pending_same_user:
+    pending_same_username_typo_email = (
+        not pending_same_user
+        and by_username is not None
+        and by_email is None
+        and by_username.get("emailVerified") is False
+        and not bool(by_username.get("active", True))
+        and (by_username.get("authProvider") or "local") == "local"
+        and await verify_password_async(req.password or "", by_username.get("passwordHash"))
+    )
+
+    if not pending_same_user and not pending_same_username_typo_email:
         if by_username is not None:
             return JSONResponse(status_code=400, content={"message": "Username is already taken!"})
         if by_email is not None:
             return _build_existing_email_register_response(by_email, norm_email)
 
+    # Check rate limit against destination email, IP, and existing pending account ID so
+    # typo-email recovery cannot bypass cooldowns or the hourly send quota.
+    pending_rate_limit_user_id = (
+        by_username["_id"]
+        if (pending_same_user or pending_same_username_typo_email) and by_username is not None
+        else None
+    )
     try:
-        await ver_repo.check_send_allowed(
+        await otp_service.rate_limiter.check_send_allowed(
             email=norm_email,
+            purpose=OTP_PURPOSE_EMAIL_VERIFICATION,
             client_ip=client_ip,
+            user_id=pending_rate_limit_user_id,
             enforce_cooldown=True,
         )
-    except VerificationRateLimitError as exc:
+    except OtpRateLimitException as exc:
         cooldown_payload: dict[str, Any] = {
+            "success": False,
+            "code": exc.code,
             "message": str(exc),
             "retryAfter": exc.retry_after_seconds,
         }
-        if pending_same_user:
-            cooldown_payload["code"] = "VERIFICATION_COOLDOWN"
+        if pending_same_user and by_username is not None:
             cooldown_payload["action"] = "VERIFY_EMAIL"
             cooldown_payload["requiresVerification"] = True
             cooldown_payload["email"] = norm_email
+            cooldown_payload["maskedEmail"] = mask_email(norm_email)
+            cooldown_payload["pendingToken"] = create_pending_registration_token(
+                user_id=str(by_username["_id"]),
+                email=norm_email,
+            )
         return JSONResponse(
-            status_code=429,
+            status_code=exc.status_code,
             headers={"Retry-After": str(exc.retry_after_seconds)},
             content=cooldown_payload,
         )
 
-    hashed = await hash_password_async(req.password)
+    hashed = await hash_password_async(req.password or "")
+    old_typo_email: str | None = None
     try:
-        if pending_same_user:
+        if pending_same_user and by_username is not None:
             user_doc = await repo.update_pending_registration(
                 by_username["_id"],
                 password_hash=hashed,
@@ -1516,8 +1659,27 @@ async def register(req: RegisterRequest, request: Request):
             )
             if user_doc is None:
                 return JSONResponse(status_code=400, content={"message": "Unable to update pending registration."})
+        elif pending_same_username_typo_email and by_username is not None:
+            old_typo_email = by_username.get("email")
+            updated_email_doc = await repo.update_pending_email(by_username["_id"], new_email=norm_email)
+            if updated_email_doc is None:
+                return JSONResponse(status_code=400, content={"message": "Unable to update pending registration."})
+            user_doc = await repo.update_pending_registration(
+                by_username["_id"],
+                password_hash=hashed,
+                full_name=clean_full_name,
+                requested_account_type=requested_type,
+            )
+            if user_doc is None:
+                return JSONResponse(status_code=400, content={"message": "Unable to update pending registration."})
+            if old_typo_email and old_typo_email != norm_email:
+                await otp_service.otp_repo.invalidate_active_otps(
+                    email=old_typo_email,
+                    purpose=OTP_PURPOSE_EMAIL_VERIFICATION,
+                    reason="email_changed",
+                )
         else:
-            # Never trust client-supplied roles on public registration; always start ROLE_USER until OTP + authorization verified.
+            # Never trust client-supplied roles on public registration; start ROLE_USER until OTP + authorization verified.
             user_doc = await repo.create_user(
                 username=clean_username,
                 email=norm_email,
@@ -1537,222 +1699,98 @@ async def register(req: RegisterRequest, request: Request):
             return JSONResponse(status_code=400, content={"message": "Username is already taken!"})
         return JSONResponse(status_code=400, content={"message": "Username or email is already registered."})
 
-    ver_doc, pin = await ver_repo.create_verification(
-        email=norm_email,
-        user_id=user_doc["_id"],
-        secret=JWT_SECRET,
-        client_ip=client_ip,
-    )
+    pending_token = create_pending_registration_token(user_id=str(user_doc["_id"]), email=norm_email)
 
     try:
-        await send_verification_pin_email(
-            to_email=norm_email,
+        outcome = await otp_service.send_verification_otp(
+            email=norm_email,
+            user_id=user_doc["_id"],
             username=clean_username,
-            pin=pin,
-            expires_minutes=EmailVerificationRepository.PIN_TTL_SECONDS // 60,
+            client_ip=client_ip,
+            purpose=OTP_PURPOSE_EMAIL_VERIFICATION,
+            enforce_cooldown=False,
+            check_rate_limit=False,
         )
     except (EmailConfigurationError, EmailDeliveryError) as exc:
-        await ver_repo.mark_delivery_failed(ver_doc["_id"])
-        return JSONResponse(
-            status_code=503,
-            content={
-                "code": "VERIFICATION_EMAIL_FAILED",
-                "action": "VERIFY_EMAIL",
-                "requiresVerification": True,
-                "email": norm_email,
-                "message": str(exc) or "Failed to send verification code right now. Please try again.",
-            },
-        )
+        err_body: dict[str, Any] = {
+            "success": False,
+            "code": getattr(exc, "code", "OTP_DELIVERY_FAILED"),
+            "action": "VERIFY_EMAIL",
+            "requiresVerification": True,
+            "email": norm_email,
+            "maskedEmail": mask_email(norm_email),
+            "pendingToken": pending_token,
+            "message": str(exc) or "Failed to send verification code right now. Please try again.",
+        }
+        retry_after = getattr(exc, "retry_after_seconds", None)
+        if retry_after:
+            err_body["retryAfter"] = retry_after
+        return JSONResponse(status_code=503, content=err_body)
 
-    await ver_repo.mark_delivered(ver_doc["_id"])
     has_invite = False
     if requested_type == "ADMIN":
         has_invite = (await AdminAuthorizationRepository(mongo_db).get_valid_pending_for_email(norm_email)) is not None
     pending_status = "PENDING" if (requested_type == "ADMIN" and not has_invite) else None
     return {
+        "success": True,
+        "code": "OTP_SENT",
         "requiresVerification": True,
-        "email": norm_email,
+        "email": outcome.email,
+        "maskedEmail": outcome.masked_email,
         "username": clean_username,
         "fullName": user_doc.get("fullName"),
         "accountType": requested_type,
         "adminRequestStatus": pending_status,
-        "expiresInSeconds": EmailVerificationRepository.PIN_TTL_SECONDS,
-        "resendCooldownSeconds": EmailVerificationRepository.RESEND_COOLDOWN_SECONDS,
+        "pendingToken": pending_token,
+        "expiresInSeconds": outcome.expires_in_seconds,
+        "resendCooldownSeconds": outcome.resend_cooldown_seconds,
         "message": "Enter the verification code sent to your email.",
     }
 
 
+@app.post("/api/auth/register")
+async def register(req: RegisterRequest, request: Request):
+    return await _register_pending_account_with_otp(req, request)
+
+
 @app.post("/api/auth/verify-email")
 async def verify_email_pin(req: VerifyEmailRequest, request: Request):
-    norm_email = normalize_email(req.email)
-    if not norm_email or not EMAIL_VALIDATION_RE.match(norm_email):
-        return JSONResponse(status_code=400, content={"message": "Please provide a valid email address."})
-
-    client_ip = _extract_client_ip(request)
-    rate_key = f"{client_ip}:{norm_email}"
-    retry_after = max(_verify_rate_limiter.check(rate_key), _verify_ip_flood_limiter.check(client_ip))
-    if retry_after > 0:
-        return JSONResponse(
-            status_code=429,
-            headers={"Retry-After": str(retry_after)},
-            content={"verified": False, "message": "Too many verification attempts. Please wait and try again."},
-        )
-
-    mongo_db = get_mongo_database()
-    if mongo_db is None:
-        raise HTTPException(status_code=503, detail="Database is unavailable")
-
-    ver_repo = EmailVerificationRepository(mongo_db)
-    outcome = await ver_repo.verify_pin(email=norm_email, pin=req.pin, secret=JWT_SECRET)
-    if not outcome.ok:
-        _verify_rate_limiter.record_failure(rate_key)
-        _verify_ip_flood_limiter.record_failure(client_ip)
-        return JSONResponse(
-            status_code=400,
-            content={
-                "verified": False,
-                "status": outcome.status,
-                "message": outcome.message,
-                "attemptsRemaining": outcome.attempts_remaining,
-            },
-        )
-
-    _verify_rate_limiter.reset(rate_key)
-    repo = UserRepository(mongo_db)
-    user_doc = await repo.get_by_id(outcome.user_id) if outcome.user_id else await repo.get_by_email(norm_email)
-    if not user_doc:
-        return JSONResponse(status_code=400, content={"verified": False, "message": "Account not found."})
-
-    requested_type = (user_doc.get("requestedAccountType") or "VIEWER").upper()
-    granted_role = None
-    authorized_by = None
-    invite_doc = None
-    if requested_type == "ADMIN":
-        invite_doc = await AdminAuthorizationRepository(mongo_db).consume_pending_for_email(
-            email=norm_email,
-            accepted_by_user_id=user_doc["_id"],
-            accepted_username=user_doc["username"],
-        )
-        if invite_doc is not None:
-            granted_role = "ROLE_ADMIN"
-            authorized_by = invite_doc.get("invitedByUsername") or "invite"
-
-    verified_user = await repo.mark_email_verified(
-        user_doc["_id"],
-        granted_role=granted_role,
-        authorized_by=authorized_by,
+    return await execute_otp_verify(
+        email=req.email,
+        code_value=req.pin,
+        purpose=OTP_PURPOSE_EMAIL_VERIFICATION,
+        request=request,
+        get_mongo_db_fn=lambda: get_mongo_database(),
+        build_otp_service_fn=_build_otp_service,
+        extract_client_ip_fn=_extract_client_ip,
+        cache_user_summary_fn=_cache_user_summary,
     )
-    if not verified_user:
-        return JSONResponse(status_code=400, content={"verified": False, "message": "Unable to activate account."})
-
-    if granted_role == "ROLE_ADMIN":
-        await PermissionAuditRepository(mongo_db).record_event(
-            event_type="ADMIN_REGISTERED",
-            actor_username=verified_user["username"],
-            actor_user_id=verified_user["_id"],
-            target_user_id=verified_user["_id"],
-            target_username=verified_user["username"],
-            target_email=norm_email,
-            permission_level="ROLE_ADMIN",
-            summary=f"{verified_user['username']} activated invited Admin account (invited by {authorized_by}).",
-        )
-    elif requested_type == "ADMIN" and (verified_user.get("role") or "ROLE_USER") != "ROLE_ADMIN":
-        verified_user = await repo.request_admin_access(verified_user["_id"]) or verified_user
-        await PermissionAuditRepository(mongo_db).record_event(
-            event_type="ADMIN_ACCESS_REQUESTED",
-            actor_username=verified_user["username"],
-            actor_user_id=verified_user["_id"],
-            target_user_id=verified_user["_id"],
-            target_username=verified_user["username"],
-            target_email=norm_email,
-            permission_level="PENDING",
-            summary=f"{verified_user['username']} requested Admin access upon email verification.",
-        )
-
-    _cache_user_summary(verified_user)
-    final_role = verified_user.get("role") or "ROLE_USER"
-    effective_type = "ADMIN" if final_role == "ROLE_ADMIN" else "VIEWER"
-    admin_req_status = verified_user.get("adminRequestStatus")
-    if final_role == "ROLE_ADMIN":
-        msg = "Your Admin account has been created successfully."
-    elif requested_type == "ADMIN" and admin_req_status == "PENDING":
-        msg = "Email verified. Standard Viewer access is active while your Admin request awaits administrator approval."
-    else:
-        msg = "Your account has been created successfully."
-
-    return {
-        "verified": True,
-        "message": msg,
-        "username": verified_user["username"],
-        "fullName": verified_user.get("fullName"),
-        "email": norm_email,
-        "role": final_role,
-        "isTeamMember": bool(verified_user.get("isTeamMember", False)),
-        "accountType": effective_type,
-        "adminRequestStatus": admin_req_status,
-    }
 
 
 @app.post("/api/auth/resend-verification")
 async def resend_verification_pin(req: ResendVerificationRequest, request: Request):
-    norm_email = normalize_email(req.email)
-    if not norm_email or len(norm_email) > 254 or not EMAIL_VALIDATION_RE.match(norm_email):
-        return JSONResponse(status_code=400, content={"message": "Please provide a valid email address."})
-
-    mongo_db = get_mongo_database()
-    if mongo_db is None:
-        raise HTTPException(status_code=503, detail="Database is unavailable")
-
-    ver_repo = EmailVerificationRepository(mongo_db)
-    repo = UserRepository(mongo_db)
-    client_ip = _extract_client_ip(request)
-
-    try:
-        await ver_repo.check_send_allowed(
-            email=norm_email,
-            client_ip=client_ip,
-            enforce_cooldown=True,
-        )
-    except VerificationRateLimitError as exc:
-        return JSONResponse(
-            status_code=429,
-            headers={"Retry-After": str(exc.retry_after_seconds)},
-            content={"message": str(exc), "retryAfter": exc.retry_after_seconds},
-        )
-
-    generic_ok = {
-        "message": "If an unverified account exists for this email, a new verification PIN has been sent.",
-        "expiresInSeconds": EmailVerificationRepository.PIN_TTL_SECONDS,
-        "resendCooldownSeconds": EmailVerificationRepository.RESEND_COOLDOWN_SECONDS,
-    }
-
-    user_doc = await repo.get_by_email(norm_email)
-    if not user_doc or user_doc.get("emailVerified") is not False:
-        return generic_ok
-
-    ver_doc, pin = await ver_repo.create_verification(
-        email=norm_email,
-        user_id=user_doc["_id"],
-        secret=JWT_SECRET,
-        client_ip=client_ip,
+    return await execute_otp_resend(
+        email=req.email,
+        purpose=OTP_PURPOSE_EMAIL_VERIFICATION,
+        request=request,
+        get_mongo_db_fn=lambda: get_mongo_database(),
+        build_otp_service_fn=_build_otp_service,
+        extract_client_ip_fn=_extract_client_ip,
     )
 
-    try:
-        await send_verification_pin_email(
-            to_email=norm_email,
-            username=user_doc["username"],
-            pin=pin,
-            expires_minutes=EmailVerificationRepository.PIN_TTL_SECONDS // 60,
-        )
-    except (EmailConfigurationError, EmailDeliveryError) as exc:
-        await ver_repo.mark_delivery_failed(ver_doc["_id"])
-        return JSONResponse(
-            status_code=503,
-            content={"message": str(exc) or "Failed to send verification email right now. Please try again."},
-        )
 
-    await ver_repo.mark_delivered(ver_doc["_id"])
-    return generic_ok
+app.include_router(
+    build_otp_router(
+        get_mongo_db_fn=lambda: get_mongo_database(),
+        build_otp_service_fn=_build_otp_service,
+        extract_client_ip_fn=_extract_client_ip,
+        cache_user_summary_fn=_cache_user_summary,
+        verify_pending_token_fn=verify_pending_registration_token,
+        create_pending_token_fn=create_pending_registration_token,
+        build_existing_email_response_fn=_build_existing_email_register_response,
+        register_from_payload_fn=_register_pending_account_with_otp,
+    )
+)
 
 
 @app.post("/api/auth/login")

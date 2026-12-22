@@ -1,0 +1,1 @@
+"""Modular FastAPI API routers for Movbee."""

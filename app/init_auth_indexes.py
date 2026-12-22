@@ -142,6 +142,31 @@ async def ensure_auth_indexes(db: Any) -> dict[str, str]:
         expire_after_seconds=0,
     )
 
+    if "otp_records" not in existing_collections:
+        await db.create_collection("otp_records")
+    otp_col = db["otp_records"]
+    results["otp_records.ix_otp_records_email_purpose_createdAt"] = await ensure_index_safe(
+        otp_col,
+        name="ix_otp_records_email_purpose_createdAt",
+        keys=[("email", ASCENDING), ("purpose", ASCENDING), ("createdAt", DESCENDING)],
+    )
+    results["otp_records.ix_otp_records_userId_purpose_createdAt"] = await ensure_index_safe(
+        otp_col,
+        name="ix_otp_records_userId_purpose_createdAt",
+        keys=[("userId", ASCENDING), ("purpose", ASCENDING), ("createdAt", DESCENDING)],
+    )
+    results["otp_records.ix_otp_records_ip_createdAt"] = await ensure_index_safe(
+        otp_col,
+        name="ix_otp_records_ip_createdAt",
+        keys=[("requestIp", ASCENDING), ("createdAt", DESCENDING)],
+    )
+    results["otp_records.ttl_otp_records_cleanupAt"] = await ensure_index_safe(
+        otp_col,
+        name="ttl_otp_records_cleanupAt",
+        keys=[("cleanupAt", ASCENDING)],
+        expire_after_seconds=0,
+    )
+
     if "admin_authorizations" not in existing_collections:
         await db.create_collection("admin_authorizations")
     admin_auth_col = db["admin_authorizations"]

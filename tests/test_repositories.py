@@ -305,6 +305,7 @@ def make_mock_db() -> dict[str, InMemoryAsyncCollection]:
             [(("roomCode", "username"), True), (("roomId", "userId"), True)]
         ),
         "email_verifications": InMemoryAsyncCollection([]),
+        "otp_records": InMemoryAsyncCollection([]),
         "admin_authorizations": InMemoryAsyncCollection([]),
         "permission_audit_logs": InMemoryAsyncCollection([]),
         "google_drive_connections": InMemoryAsyncCollection([(("userId",), False)]),

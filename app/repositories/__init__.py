@@ -29,6 +29,7 @@ from .google_drive import (
     PLAYBACK_SESSION_STATUSES,
     PlaybackSessionRepository,
 )
+from .otp_repository import OtpRepository
 from .permission_audit import PermissionAuditRepository
 from .room_memberships import (
     PERMISSION_FULL_ACCESS,
@@ -49,6 +50,7 @@ __all__ = [
     "GoogleDriveConnectionRepository",
     "GoogleDriveFileCacheRepository",
     "InvalidIdentifierError",
+    "OtpRepository",
     "PERMISSION_FULL_ACCESS",
     "PERMISSION_STANDARD",
     "PLAYBACK_METHODS",

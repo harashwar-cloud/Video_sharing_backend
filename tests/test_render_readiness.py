@@ -27,6 +27,10 @@ def _run_render_probe(env_overrides: dict[str, str], code: str) -> dict:
         "PRODUCTION",
         "TRUST_PROXY_HEADERS",
         "JWT_SECRET",
+        "OTP_HASH_SECRET",
+        "EMAIL_PROVIDER",
+        "RESEND_API_KEY",
+        "SMTP_FROM_EMAIL",
     ):
         env.pop(key, None)
     env.update(env_overrides)
@@ -111,6 +115,10 @@ with TestClient(main_mod.app) as client:
             "RENDER": "true",
             "MONGODB_URI": "",
             "JWT_SECRET": "render-test-jwt-secret-key-at-least-32-chars",
+            "OTP_HASH_SECRET": "render-test-otp-hash-secret-key-32-bytes-long",
+            "EMAIL_PROVIDER": "resend",
+            "RESEND_API_KEY": "re_render_test_key_123456",
+            "SMTP_FROM_EMAIL": "noreply@movbee.example",
         },
         code,
     )
@@ -148,6 +156,10 @@ with TestClient(main_mod.app) as client:
             "RENDER": "true",
             "MONGODB_URI": "",
             "JWT_SECRET": "render-test-jwt-secret-key-at-least-32-chars",
+            "OTP_HASH_SECRET": "render-test-otp-hash-secret-key-32-bytes-long",
+            "EMAIL_PROVIDER": "resend",
+            "RESEND_API_KEY": "re_render_test_key_123456",
+            "SMTP_FROM_EMAIL": "noreply@movbee.example",
             "UPLOAD_DIR": str(disk_uploads),
         },
         code,

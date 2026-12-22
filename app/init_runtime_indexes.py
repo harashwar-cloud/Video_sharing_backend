@@ -134,6 +134,28 @@ RUNTIME_INDEX_SPECS: tuple[RuntimeIndexSpec, ...] = (
         [("expiresAt", ASCENDING)],
         expire_after_seconds=0,
     ),
+    # otp_records (cleanup TTL is intentionally decoupled from application expiresAt)
+    RuntimeIndexSpec(
+        "otp_records",
+        "ix_otp_records_email_purpose_createdAt",
+        [("email", ASCENDING), ("purpose", ASCENDING), ("createdAt", DESCENDING)],
+    ),
+    RuntimeIndexSpec(
+        "otp_records",
+        "ix_otp_records_userId_purpose_createdAt",
+        [("userId", ASCENDING), ("purpose", ASCENDING), ("createdAt", DESCENDING)],
+    ),
+    RuntimeIndexSpec(
+        "otp_records",
+        "ix_otp_records_ip_createdAt",
+        [("requestIp", ASCENDING), ("createdAt", DESCENDING)],
+    ),
+    RuntimeIndexSpec(
+        "otp_records",
+        "ttl_otp_records_cleanupAt",
+        [("cleanupAt", ASCENDING)],
+        expire_after_seconds=0,
+    ),
     # admin_authorizations
     RuntimeIndexSpec(
         "admin_authorizations",

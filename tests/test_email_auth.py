@@ -151,11 +151,12 @@ def test_registration_validation_and_role_enforcement(email_auth_env):
     assert stored_user["emailVerified"] is False
     assert stored_user["active"] is False
 
-    # Verification record stores hashed PIN only, never plaintext PIN
-    ver_rec = mock_mongo_db["email_verifications"].docs[0]
-    assert "pin" not in ver_rec
-    assert ver_rec["pinHash"] != pin
-    assert len(ver_rec["pinHash"]) == 64
+    # Verification record stores hashed OTP only, never plaintext PIN
+    ver_rec = mock_mongo_db["otp_records"].docs[0]
+    assert "pin" not in ver_rec and "otp" not in ver_rec
+    assert ver_rec["otpHash"] != pin
+    assert len(ver_rec["otpHash"]) == 64
+    assert ver_rec["purpose"] == "email_verification"
 
 
 def test_unverified_login_blocked_then_verified_username_or_email_login(email_auth_env, caplog):
@@ -262,13 +263,13 @@ def test_wrong_pin_attempts_expiry_and_resend_invalidation_cooldown(email_auth_e
     assert locked.status_code == 400
 
     # Backdate first record beyond 60s cooldown so resend works and issues a new PIN
-    mock_mongo_db["email_verifications"].docs[0]["createdAt"] = utc_now() - timedelta(seconds=65)
+    mock_mongo_db["otp_records"].docs[0]["createdAt"] = utc_now() - timedelta(seconds=65)
     resend_ok = client.post("/api/auth/resend-verification", json={"email": "charlie@example.com"})
     assert resend_ok.status_code == 200
     second_pin = sent_emails[1]["pin"]
 
     # Simulate expiry (> 10 min) on second PIN
-    mock_mongo_db["email_verifications"].docs[1]["expiresAt"] = utc_now() - timedelta(seconds=5)
+    mock_mongo_db["otp_records"].docs[1]["expiresAt"] = utc_now() - timedelta(seconds=5)
     expired_res = client.post("/api/auth/verify-email", json={"email": "charlie@example.com", "pin": second_pin})
     assert expired_res.status_code == 400
     assert expired_res.json()["status"] == "expired"
@@ -280,7 +281,7 @@ def test_wrong_pin_attempts_expiry_and_resend_invalidation_cooldown(email_auth_e
     assert len(sent_emails) == 2
 
     # Issue a third PIN after advancing cooldown, then verify cleanly
-    mock_mongo_db["email_verifications"].docs[1]["createdAt"] = utc_now() - timedelta(seconds=65)
+    mock_mongo_db["otp_records"].docs[1]["createdAt"] = utc_now() - timedelta(seconds=65)
     assert client.post("/api/auth/resend-verification", json={"email": "charlie@example.com"}).status_code == 200
     third_pin = sent_emails[2]["pin"]
 
@@ -309,7 +310,7 @@ def test_email_delivery_failure_does_not_verify_and_allows_safe_retry(email_auth
     assert len(mock_mongo_db["users"].docs) == 1
     assert mock_mongo_db["users"].docs[0]["emailVerified"] is False
     assert mock_mongo_db["users"].docs[0]["active"] is False
-    assert mock_mongo_db["email_verifications"].docs[0]["deliveryStatus"] == "failed"
+    assert mock_mongo_db["otp_records"].docs[0]["deliveryStatus"] == "failed"
 
     # Restore SMTP and retry registration with same credentials -> succeeds WITHOUT duplicate user document
     async def recovered_smtp(*, to_email: str, username: str, pin: str, expires_minutes: int = 10):
@@ -356,13 +357,13 @@ def test_hourly_email_rate_limit_enforced(email_auth_env):
 
     # Space out prior sends > 60s apart within the 1-hour window up to EMAIL_RATE_LIMIT_MAX (5)
     for idx in range(EmailVerificationRepository.EMAIL_RATE_LIMIT_MAX - 1):
-        for rec in mock_mongo_db["email_verifications"].docs:
+        for rec in mock_mongo_db["otp_records"].docs:
             rec["createdAt"] = rec["createdAt"] - timedelta(seconds=65)
         r = client.post("/api/auth/resend-verification", json={"email": "limiter@example.com"})
         assert r.status_code == 200
 
     # Advance latest past cooldown, hourly email cap (5 in 1 hour) still blocks 6th
-    for rec in mock_mongo_db["email_verifications"].docs:
+    for rec in mock_mongo_db["otp_records"].docs:
         rec["createdAt"] = rec["createdAt"] - timedelta(seconds=65)
     capped = client.post("/api/auth/resend-verification", json={"email": "limiter@example.com"})
     assert capped.status_code == 429
@@ -570,7 +571,7 @@ async def test_registration_distinguishes_pending_verified_google_and_cooldown_s
     assert cooldown_retry.status_code == 429
     cooldown_body = cooldown_retry.json()
     assert cooldown_body["requiresVerification"] is True
-    assert cooldown_body["code"] == "VERIFICATION_COOLDOWN"
+    assert cooldown_body["code"] == "OTP_COOLDOWN"
     assert cooldown_body["email"] == "cool@example.com"
 
 
