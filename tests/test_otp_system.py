@@ -47,6 +47,7 @@ def otp_env(tmp_path, monkeypatch):
     monkeypatch.setenv("OTP_HASH_SECRET", "otp-dedicated-hmac-secret-key-32-bytes-min")
     monkeypatch.setenv("BROWSER_WORKER_SECRET", "otp-test-worker-secret")
     monkeypatch.setenv("BROWSER_WORKER_URL", "http://127.0.0.1:18999")
+    monkeypatch.setenv("REGISTRATION_ENABLED", "true")
     monkeypatch.setenv("EMAIL_PROVIDER", "resend")
     monkeypatch.setenv("RESEND_API_KEY", "re_live_mock_key_999")
     monkeypatch.setenv("SMTP_FROM_EMAIL", "verify@movbee.example")

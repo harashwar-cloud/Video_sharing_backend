@@ -27,6 +27,7 @@ def google_auth_env(tmp_path, monkeypatch):
     monkeypatch.setenv("BROWSER_WORKER_SECRET", "google-auth-test-worker-secret")
     monkeypatch.setenv("BROWSER_WORKER_URL", "http://127.0.0.1:18999")
     monkeypatch.setenv("GOOGLE_CLIENT_ID", "1234567890-testclient.apps.googleusercontent.com")
+    monkeypatch.setenv("REGISTRATION_ENABLED", "true")
 
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker

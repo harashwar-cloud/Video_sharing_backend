@@ -35,6 +35,7 @@ def sec_env(tmp_path, monkeypatch):
     monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "phase-a-drive-secret")
     monkeypatch.setenv("GOOGLE_TOKEN_ENCRYPTION_KEY", Fernet.generate_key().decode("ascii"))
     monkeypatch.setenv("FRONTEND_URL", "http://127.0.0.1:5173")
+    monkeypatch.setenv("REGISTRATION_ENABLED", "true")
 
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker

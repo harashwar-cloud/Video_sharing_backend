@@ -77,6 +77,7 @@ def drive_env(tmp_path, monkeypatch):
     monkeypatch.setenv("GOOGLE_DRIVE_API_KEY", "test-public-drive-api-key")
     monkeypatch.setenv("GOOGLE_TOKEN_ENCRYPTION_KEY", TEST_FERNET_KEY)
     monkeypatch.setenv("FRONTEND_URL", "http://127.0.0.1:5173")
+    monkeypatch.setenv("REGISTRATION_ENABLED", "true")
 
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker

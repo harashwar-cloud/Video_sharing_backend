@@ -21,6 +21,10 @@ from app.services.otp import (
     validate_email,
     validate_purpose,
 )
+from app.services.registration_policy import (
+    build_registration_disabled_response,
+    is_registration_enabled,
+)
 
 
 class OtpSendRequest(BaseModel):
@@ -225,6 +229,9 @@ def build_otp_router(
         # Full registration payload -> create/update pending registration and dispatch OTP
         if req.username is not None or req.password is not None or req.confirmPassword is not None:
             return await register_from_payload_fn(req, request)
+
+        if not req.pendingToken and not is_registration_enabled():
+            return build_registration_disabled_response()
 
         mongo_db = get_mongo_db_fn()
         if mongo_db is None:

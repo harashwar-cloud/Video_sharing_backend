@@ -102,6 +102,11 @@ from .services.google_auth_service import (
     GoogleTokenInvalidError,
     verify_google_id_token,
 )
+from .services.registration_policy import (
+    REGISTRATION_DISABLED_DETAIL,
+    build_registration_disabled_response,
+    is_registration_enabled,
+)
 from .services.google_drive_service import (
     DriveAccessDeniedError,
     DriveAuthorizationError,
@@ -217,6 +222,10 @@ async def lifespan(fastapi_app: FastAPI):
             email_cfg.provider,
             email_cfg.code,
         )
+    logger.info(
+        "New account registration gate: %s.",
+        "enabled" if is_registration_enabled() else "temporarily locked (REGISTRATION_ENABLED=false)",
+    )
     try:
         yield
     finally:
@@ -1468,8 +1477,18 @@ async def health_check():
         "service": "movbee-backend",
         "runtime": runtime,
         "ephemeralFilesystem": ephemeral_fs,
+        "registrationEnabled": is_registration_enabled(),
         "bridge": browser_control_plane.get_bridge_health(),
         "storage": get_storage_health_summary(),
+    }
+
+
+@app.get("/api/auth/registration-status")
+async def get_registration_status():
+    enabled = is_registration_enabled()
+    return {
+        "registrationEnabled": enabled,
+        "message": None if enabled else REGISTRATION_DISABLED_DETAIL,
     }
 
 
@@ -1549,6 +1568,9 @@ async def _register_pending_account_with_otp(
     req: RegisterRequest | OtpSendRequest,
     request: Request,
 ) -> JSONResponse | dict[str, Any]:
+    if not is_registration_enabled():
+        return build_registration_disabled_response()
+
     try:
         clean_username, norm_email, clean_full_name = _validate_registration_inputs(
             req.username or "",
@@ -1960,6 +1982,9 @@ async def google_sign_in(req: GoogleAuthRequest):
             status_code=403,
             detail="No Admin account exists for this Google account.",
         )
+
+    if not is_registration_enabled():
+        return build_registration_disabled_response()
 
     effective_account_type = requested_type or "VIEWER"
 

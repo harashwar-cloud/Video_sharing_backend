@@ -26,6 +26,7 @@ def stomp_env(tmp_path, monkeypatch):
     monkeypatch.setenv("JWT_SECRET", "stage3b2-test-jwt-secret-key-at-least-32-bytes")
     monkeypatch.setenv("BROWSER_WORKER_SECRET", "stage3b2-test-worker-secret")
     monkeypatch.setenv("BROWSER_WORKER_URL", "http://127.0.0.1:18999")
+    monkeypatch.setenv("REGISTRATION_ENABLED", "true")
 
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
