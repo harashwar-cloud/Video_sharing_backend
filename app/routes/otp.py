@@ -124,8 +124,7 @@ async def execute_otp_verify(
 
     verified_user = outcome.user
     cache_user_summary_fn(verified_user)
-    final_role = outcome.granted_role or verified_user.get("role") or "ROLE_USER"
-    effective_type = "ADMIN" if final_role == "ROLE_ADMIN" else "VIEWER"
+    final_role = verified_user.get("role") or "ROLE_USER"
     return {
         "success": True,
         "verified": True,
@@ -137,8 +136,8 @@ async def execute_otp_verify(
         "maskedEmail": mask_email(norm_email),
         "role": final_role,
         "isTeamMember": bool(verified_user.get("isTeamMember", False)),
-        "accountType": effective_type,
-        "adminRequestStatus": outcome.admin_request_status,
+        "accountType": "STANDARD",
+        "adminRequestStatus": None,
     }
 
 

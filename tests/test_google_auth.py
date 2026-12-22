@@ -377,26 +377,16 @@ async def test_google_registration_account_type_viewer_admin_pending_and_link_pr
         lambda cred, req, audience=None: claims_by_tok[cred],
     )
 
-    # 1. Invalid accountType rejected with 400
-    assert (
-        client.post(
-            "/api/auth/google",
-            json={"credential": "tok-viewer", "accountType": "ROOT"},
-        ).status_code
-        == 400
-    )
-
-    # 2. Direct Viewer registration via Google
+    # 1. Public Google registration ignores accountType and creates a standard account (ROLE_USER, isTeamMember=False)
     res_v = client.post(
         "/api/auth/google",
         json={"credential": "tok-viewer", "accountType": "VIEWER"},
     )
     assert res_v.status_code == 200
     assert res_v.json()["role"] == "ROLE_USER"
-    assert res_v.json()["requestedAccountType"] == "VIEWER"
-    assert res_v.json()["adminRequestStatus"] is None
+    assert res_v.json()["isTeamMember"] is False
 
-    # Existing Google Viewer selecting ADMIN on re-registration preserves existing ROLE_USER
+    # Existing Google user retrying with accountType=ADMIN preserves ROLE_USER and isNewUser=False
     res_v_retry = client.post(
         "/api/auth/google",
         json={"credential": "tok-viewer", "accountType": "ADMIN"},
@@ -405,25 +395,30 @@ async def test_google_registration_account_type_viewer_admin_pending_and_link_pr
     assert res_v_retry.json()["role"] == "ROLE_USER"
     assert res_v_retry.json()["isNewUser"] is False
 
-    # 3. Uninvited Google Admin registration -> creates ROLE_USER + adminRequestStatus=PENDING until approved/invited
+    # 2. Requesting accountType=ADMIN or invalid accountType never elevates global privileges or sets pending status
     res_a = client.post(
         "/api/auth/google",
         json={"credential": "tok-req-admin", "accountType": "ADMIN"},
     )
     assert res_a.status_code == 200
     assert res_a.json()["role"] == "ROLE_USER"
-    assert res_a.json()["adminRequestStatus"] == "PENDING"
+    assert res_a.json()["isTeamMember"] is False
     assert res_a.json()["isNewUser"] is True
 
-    # Invited Google Admin registration consumes invitation -> receives ROLE_ADMIN directly
+    # 3. Existing Movbee Team Google account preserves ROLE_ADMIN + isTeamMember=True
     from app.init_admin import initialize_first_admin
-    from app.repositories import AdminAuthorizationRepository
 
-    inviter = await initialize_first_admin(mock_mongo_db, username="g_root_admin", password="Root!Password1")
-    await AdminAuthorizationRepository(mock_mongo_db).create_invitation(
+    await initialize_first_admin(mock_mongo_db, username="g_root_admin", password="Root!Password1")
+    await repo.create_user(
+        username="g_team_user",
+        password_hash=None,
+        role="ROLE_ADMIN",
+        is_team_member=True,
+        active=True,
         email="invited_google@workspace.org",
-        invited_by_id=inviter["id"],
-        invited_by_username=inviter["username"],
+        email_verified=True,
+        auth_provider="google",
+        google_sub="sub-g-invited-admin",
     )
     claims_by_tok["tok-invited-admin"] = {
         "iss": "https://accounts.google.com",
@@ -431,30 +426,24 @@ async def test_google_registration_account_type_viewer_admin_pending_and_link_pr
         "sub": "sub-g-invited-admin",
         "email": "invited_google@workspace.org",
         "email_verified": True,
-        "name": "Invited Google Admin",
+        "name": "Movbee Team Member",
     }
-    res_invited = client.post(
-        "/api/auth/google",
-        json={"credential": "tok-invited-admin", "accountType": "ADMIN"},
-    )
-    assert res_invited.status_code == 200
-    assert res_invited.json()["role"] == "ROLE_ADMIN"
-    assert res_invited.json()["isNewUser"] is True
+    auto_team = client.post("/api/auth/google", json={"credential": "tok-invited-admin"})
+    assert auto_team.status_code == 200
+    assert auto_team.json()["role"] == "ROLE_ADMIN"
+    assert auto_team.json()["isTeamMember"] is True
+    assert auto_team.json()["isNewUser"] is False
 
-    # Returning Google Admin login without expectedRole automatically authenticates as ROLE_ADMIN
-    auto_admin = client.post("/api/auth/google", json={"credential": "tok-invited-admin"})
-    assert auto_admin.status_code == 200
-    assert auto_admin.json()["role"] == "ROLE_ADMIN"
-
-    # Existing Admin signing in with accountType=VIEWER NEVER downgrades ROLE_ADMIN
-    keep_admin = client.post(
+    # Signing in with accountType=VIEWER never downgrades an existing Team member
+    keep_team = client.post(
         "/api/auth/google",
         json={"credential": "tok-invited-admin", "accountType": "VIEWER"},
     )
-    assert keep_admin.status_code == 200
-    assert keep_admin.json()["role"] == "ROLE_ADMIN"
+    assert keep_team.status_code == 200
+    assert keep_team.json()["role"] == "ROLE_ADMIN"
+    assert keep_team.json()["isTeamMember"] is True
 
-    # 4. Existing local Viewer linking Google preserves existing ROLE_USER
+    # 4. Existing local user linking Google preserves ROLE_USER
     await repo.create_user(
         username="local_applicant",
         email="local_applicant@example.com",

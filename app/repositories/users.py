@@ -38,7 +38,7 @@ class UserRepository:
         payload: dict[str, Any] = {
             "id": serialize_id(doc.get("_id")),
             "username": doc["username"],
-            "role": doc.get("role") or "ROLE_VIEWER",
+            "role": doc.get("role") or "ROLE_USER",
             "active": bool(doc.get("active", True)),
             "createdAt": format_iso_utc(doc.get("createdAt")),
             "authProvider": doc.get("authProvider") or ("google" if doc.get("googleSub") and not doc.get("passwordHash") else "local"),
@@ -510,7 +510,7 @@ class UserRepository:
         return doc
 
     async def grant_team_member(self, username: str) -> dict[str, Any] | None:
-        """Promote an existing active ROLE_ADMIN user to Movbee internal team member (CLI only)."""
+        """Promote an existing active user to Movbee internal team member (CLI only)."""
         clean = (username or "").strip()
         if not clean:
             raise ValueError("Username is required.")
@@ -519,11 +519,9 @@ class UserRepository:
             return None
         if not bool(target.get("active", True)):
             raise ValueError("Cannot grant team privileges to an inactive account.")
-        if target.get("role") != "ROLE_ADMIN":
-            raise ValueError("User must hold ROLE_ADMIN before receiving team privileges.")
         return await self.collection.find_one_and_update(
             {"_id": target["_id"]},
-            {"$set": {"isTeamMember": True, "updatedAt": utc_now()}},
+            {"$set": {"role": "ROLE_ADMIN", "isTeamMember": True, "updatedAt": utc_now()}},
             return_document=ReturnDocument.AFTER,
         )
 

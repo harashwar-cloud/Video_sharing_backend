@@ -412,22 +412,8 @@ class OtpService:
             )
 
         requested_type = (user_doc.get("requestedAccountType") or "VIEWER").upper()
-        granted_role: str | None = None
-        authorized_by: str | None = None
-        if requested_type == "ADMIN":
-            invite_doc = await AdminAuthorizationRepository(self.db).consume_pending_for_email(
-                email=norm_email,
-                accepted_by_user_id=user_doc["_id"],
-                accepted_username=user_doc["username"],
-            )
-            if invite_doc is not None:
-                granted_role = "ROLE_ADMIN"
-                authorized_by = invite_doc.get("invitedByUsername") or "invite"
-
         verified_user = await self.user_repo.mark_email_verified(
             user_doc["_id"],
-            granted_role=granted_role,
-            authorized_by=authorized_by,
         )
         if not verified_user:
             return OtpVerifyOutcome(
@@ -437,51 +423,18 @@ class OtpService:
                 message="Unable to activate account.",
             )
 
-        audit_repo = PermissionAuditRepository(self.db)
-        if granted_role == "ROLE_ADMIN":
-            await audit_repo.record_event(
-                event_type="ADMIN_REGISTERED",
-                actor_username=verified_user["username"],
-                actor_user_id=verified_user["_id"],
-                target_user_id=verified_user["_id"],
-                target_username=verified_user["username"],
-                target_email=norm_email,
-                permission_level="ROLE_ADMIN",
-                summary=f"{verified_user['username']} activated invited Admin account (invited by {authorized_by}).",
-            )
-        elif requested_type == "ADMIN" and (verified_user.get("role") or "ROLE_USER") != "ROLE_ADMIN":
-            verified_user = await self.user_repo.request_admin_access(verified_user["_id"]) or verified_user
-            await audit_repo.record_event(
-                event_type="ADMIN_ACCESS_REQUESTED",
-                actor_username=verified_user["username"],
-                actor_user_id=verified_user["_id"],
-                target_user_id=verified_user["_id"],
-                target_username=verified_user["username"],
-                target_email=norm_email,
-                permission_level="PENDING",
-                summary=f"{verified_user['username']} requested Admin access upon email verification.",
-            )
-
         self.rate_limiter.reset_verify_failures(email=norm_email, client_ip=client_ip)
 
         final_role = verified_user.get("role") or "ROLE_USER"
-        admin_req_status = verified_user.get("adminRequestStatus")
-        if final_role == "ROLE_ADMIN":
-            msg = "Your Admin account has been created successfully."
-        elif requested_type == "ADMIN" and admin_req_status == "PENDING":
-            msg = "Email verified. Standard Viewer access is active while your Admin request awaits administrator approval."
-        else:
-            msg = "Your account has been created successfully."
-
         return OtpVerifyOutcome(
             ok=True,
             code="OTP_VERIFIED",
             status="verified",
-            message=msg,
+            message="Your Movbee account has been verified and is ready.",
             attempts_remaining=max(0, max_attempts - current_attempts),
             user=verified_user,
             granted_role=final_role,
-            admin_request_status=admin_req_status,
+            admin_request_status=None,
         )
 
     async def change_pending_email(

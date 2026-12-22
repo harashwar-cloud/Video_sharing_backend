@@ -115,6 +115,11 @@ RUNTIME_INDEX_SPECS: tuple[RuntimeIndexSpec, ...] = (
         "ix_memberships_roomCode_active_username",
         [("roomCode", ASCENDING), ("active", ASCENDING), ("username", ASCENDING)],
     ),
+    RuntimeIndexSpec(
+        "room_memberships",
+        "ix_memberships_roomCode_active_roomRole",
+        [("roomCode", ASCENDING), ("active", ASCENDING), ("roomRole", ASCENDING)],
+    ),
     RuntimeIndexSpec("room_memberships", "ix_memberships_username_active", [("username", ASCENDING), ("active", ASCENDING)]),
     RuntimeIndexSpec("room_memberships", "ix_memberships_userId_active", [("userId", ASCENDING), ("active", ASCENDING)]),
     # email_verifications
@@ -197,6 +202,46 @@ RUNTIME_INDEX_SPECS: tuple[RuntimeIndexSpec, ...] = (
         "ttl_playback_sessions_expiresAt",
         [("expiresAt", ASCENDING)],
         expire_after_seconds=0,
+    ),
+    # public_drive_collections
+    RuntimeIndexSpec(
+        "public_drive_collections",
+        "ux_pub_collections_folderId",
+        [("normalizedFolderId", ASCENDING)],
+        unique=True,
+    ),
+    RuntimeIndexSpec(
+        "public_drive_collections",
+        "ix_pub_collections_owner_createdAt",
+        [("ownerUserId", ASCENDING), ("createdAt", DESCENDING)],
+    ),
+    RuntimeIndexSpec(
+        "public_drive_collections",
+        "ix_pub_collections_status_lastSyncedAt",
+        [("status", ASCENDING), ("lastSyncedAt", DESCENDING)],
+    ),
+    # public_drive_items
+    RuntimeIndexSpec(
+        "public_drive_items",
+        "ux_pub_items_col_fileId",
+        [("collectionId", ASCENDING), ("driveFileId", ASCENDING)],
+        unique=True,
+    ),
+    RuntimeIndexSpec(
+        "public_drive_items",
+        "ix_pub_items_col_cat_order",
+        [("collectionId", ASCENDING), ("category", ASCENDING), ("sortOrder", ASCENDING)],
+    ),
+    # public_drive_reports
+    RuntimeIndexSpec(
+        "public_drive_reports",
+        "ix_pub_reports_status_createdAt",
+        [("status", ASCENDING), ("createdAt", DESCENDING)],
+    ),
+    RuntimeIndexSpec(
+        "public_drive_reports",
+        "ix_pub_reports_col_createdAt",
+        [("collectionId", ASCENDING), ("createdAt", DESCENDING)],
     ),
 )
 

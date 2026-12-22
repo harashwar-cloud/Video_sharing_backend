@@ -69,10 +69,8 @@ class RoomRepository:
         creator_snapshot = doc.get("creator") or {}
         if creator_doc is not None:
             creator_username = creator_doc.get("username")
-            creator_role = creator_doc.get("role") or "ROLE_VIEWER"
         else:
             creator_username = creator_snapshot.get("username")
-            creator_role = creator_snapshot.get("role") or "ROLE_VIEWER"
 
         resolved_video = (
             current_video_payload
@@ -88,9 +86,10 @@ class RoomRepository:
             "creator": {
                 "id": serialize_id(doc.get("creatorId")),
                 "username": creator_username,
-                "role": creator_role,
+                "role": "ROOM_ADMIN",
             },
             "isPasswordProtected": bool(doc.get("isPasswordProtected", False)),
+            "chatLocked": bool(doc.get("chatLocked", False)),
             "active": bool(doc.get("active", True)),
             "createdAt": format_iso_utc(doc.get("createdAt")),
         }
@@ -170,6 +169,7 @@ class RoomRepository:
             "currentVideoLegacyId": legacy_video_val,
             "isPasswordProtected": bool(is_password_protected),
             "passwordHash": password_hash if is_password_protected else None,
+            "chatLocked": False,
             "active": bool(active),
             "createdAt": now,
             "playbackState": {
@@ -226,6 +226,31 @@ class RoomRepository:
             return_document=ReturnDocument.AFTER,
         )
 
+    async def update_room_settings(
+        self,
+        code: str,
+        *,
+        name: str | None = None,
+        chat_locked: bool | None = None,
+    ) -> dict[str, Any] | None:
+        """Update room-level settings (display name, chat lock) without altering ownership."""
+        updates: dict[str, Any] = {}
+        if name is not None:
+            clean_name = name.strip()
+            if not clean_name:
+                raise ValueError("Room name cannot be empty.")
+            updates["name"] = clean_name[:120]
+        if chat_locked is not None:
+            updates["chatLocked"] = bool(chat_locked)
+        if not updates:
+            return await self.get_by_code(code)
+        updates["updatedAt"] = utc_now()
+        return await self.collection.find_one_and_update(
+            {"code": code},
+            {"$set": updates},
+            return_document=ReturnDocument.AFTER,
+        )
+
     async def set_current_video_and_reset_playback(
         self,
         code: str,
@@ -254,6 +279,34 @@ class RoomRepository:
                 "$set": {
                     "currentVideoId": vid_oid,
                     "currentVideoLegacyId": legacy_video_val,
+                    "currentPublicLibraryItemId": None,
+                    "playbackState.playing": False,
+                    "playbackState.currentTime": 0.0,
+                    "playbackState.lastUpdatedById": user_oid,
+                    "playbackState.lastUpdatedAt": now,
+                }
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+
+    async def set_current_public_library_item_and_reset_playback(
+        self,
+        code: str,
+        *,
+        public_item_id: str | ObjectId,
+        updated_by_id: str | ObjectId | None = None,
+    ) -> dict[str, Any] | None:
+        """Select a sanitized Public Drive Library video item for Watch Together playback."""
+        item_oid = parse_object_id(public_item_id)
+        user_oid = parse_optional_object_id(updated_by_id, "updated_by_id")
+        now = utc_now()
+        return await self.collection.find_one_and_update(
+            {"code": code},
+            {
+                "$set": {
+                    "currentVideoId": None,
+                    "currentVideoLegacyId": None,
+                    "currentPublicLibraryItemId": item_oid,
                     "playbackState.playing": False,
                     "playbackState.currentTime": 0.0,
                     "playbackState.lastUpdatedById": user_oid,

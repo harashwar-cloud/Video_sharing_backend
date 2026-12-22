@@ -31,11 +31,24 @@ from .google_drive import (
 )
 from .otp_repository import OtpRepository
 from .permission_audit import PermissionAuditRepository
+from .public_drive import (
+    PUBLIC_DRIVE_CATEGORIES,
+    PUBLIC_DRIVE_COLLECTION_STATUSES,
+    PUBLIC_DRIVE_REPORT_STATUSES,
+    PublicDriveCollectionRepository,
+    PublicDriveItemRepository,
+    PublicDriveReportRepository,
+)
 from .room_memberships import (
     PERMISSION_FULL_ACCESS,
     PERMISSION_STANDARD,
     ROOM_FULL_ACCESS_CAPABILITIES,
+    ROOM_ROLE_ADMIN,
+    ROOM_ROLE_VIEWER,
     RoomMembershipRepository,
+    VALID_ROOM_ROLES,
+    normalize_room_role_value,
+    resolve_effective_room_role,
 )
 from .rooms import RoomRepository
 from .users import UserRepository
@@ -55,15 +68,24 @@ __all__ = [
     "PERMISSION_STANDARD",
     "PLAYBACK_METHODS",
     "PLAYBACK_SESSION_STATUSES",
+    "PUBLIC_DRIVE_CATEGORIES",
+    "PUBLIC_DRIVE_COLLECTION_STATUSES",
+    "PUBLIC_DRIVE_REPORT_STATUSES",
     "PermissionAuditRepository",
     "PinVerificationOutcome",
     "PlaybackSessionRepository",
+    "PublicDriveCollectionRepository",
+    "PublicDriveItemRepository",
+    "PublicDriveReportRepository",
     "ROOM_FULL_ACCESS_CAPABILITIES",
+    "ROOM_ROLE_ADMIN",
+    "ROOM_ROLE_VIEWER",
     "RepositoryError",
     "RoomMembershipRepository",
     "RoomRepository",
     "UserRepository",
     "VALID_CHAT_TYPES",
+    "VALID_ROOM_ROLES",
     "VALID_VIDEO_SOURCES",
     "VerificationRateLimitError",
     "VideoRepository",
@@ -71,8 +93,10 @@ __all__ = [
     "format_iso_utc",
     "is_playable_video_doc",
     "normalize_email",
+    "normalize_room_role_value",
     "parse_object_id",
     "parse_optional_object_id",
+    "resolve_effective_room_role",
     "resolve_id_or_legacy_filter",
     "serialize_id",
     "try_parse_object_id",

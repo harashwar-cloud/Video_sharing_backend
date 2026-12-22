@@ -12,6 +12,7 @@ from .base import (
     parse_object_id,
     parse_optional_object_id,
     serialize_id,
+    try_parse_object_id,
     utc_now,
 )
 
@@ -109,3 +110,17 @@ class ChatMessageRepository:
         docs = [doc async for doc in cursor]
         docs.reverse()
         return docs
+
+    async def delete_room_message(
+        self,
+        *,
+        room_code: str,
+        message_id: str | ObjectId,
+    ) -> dict[str, Any] | None:
+        """Atomically delete a single chat message scoped strictly to room_code."""
+        oid = try_parse_object_id(message_id)
+        if oid is None:
+            return None
+        return await self.collection.find_one_and_delete(
+            {"_id": oid, "roomCode": room_code}
+        )

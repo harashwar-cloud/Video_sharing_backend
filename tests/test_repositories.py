@@ -88,6 +88,8 @@ def _matches_filter(doc: dict[str, Any], query: dict[str, Any]) -> bool:
                     matched = False
                 elif op == "$in" and actual not in cmp_val:
                     matched = False
+                elif op == "$nin" and actual in cmp_val:
+                    matched = False
                 elif op == "$type" and not _matches_bson_type(actual, cmp_val):
                     matched = False
             if not matched:
@@ -126,6 +128,7 @@ class _UpdateResult:
     def __init__(self, matched_count: int, modified_count: int) -> None:
         self.matched_count = matched_count
         self.modified_count = modified_count
+        self.deleted_count = modified_count
 
 
 def _sort_key_value(val: Any) -> tuple[int, Any]:
@@ -148,10 +151,15 @@ class _AsyncCursor:
     def __init__(self, docs: list[dict[str, Any]]) -> None:
         self._docs = list(docs)
         self._sort_spec: list[tuple[str, int]] = []
+        self._skip: int = 0
         self._limit: int | None = None
 
     def sort(self, spec: list[tuple[str, int]]) -> "_AsyncCursor":
         self._sort_spec = list(spec)
+        return self
+
+    def skip(self, count: int) -> "_AsyncCursor":
+        self._skip = max(0, int(count or 0))
         return self
 
     def limit(self, count: int) -> "_AsyncCursor":
@@ -162,6 +170,8 @@ class _AsyncCursor:
         items = list(self._docs)
         for field, direction in reversed(self._sort_spec):
             items.sort(key=lambda d: _sort_key_value(_get_nested(d, field)), reverse=(direction == DESCENDING))
+        if self._skip > 0:
+            items = items[self._skip :]
         if self._limit is not None and self._limit > 0:
             items = items[: self._limit]
         self._iter = iter(items)
@@ -217,6 +227,10 @@ class InMemoryAsyncCollection:
     ) -> _AsyncCursor:
         matched = [_apply_projection(d, projection) for d in self.docs if _matches_filter(d, query)]
         return _AsyncCursor(matched)
+
+    async def count_documents(self, query: dict[str, Any] | None = None) -> int:
+        q = query or {}
+        return sum(1 for d in self.docs if _matches_filter(d, q))
 
     async def find_one_and_update(
         self,
@@ -292,6 +306,17 @@ class InMemoryAsyncCollection:
                 return self.docs.pop(idx)
         return None
 
+    async def delete_many(self, query: dict[str, Any]) -> _UpdateResult:
+        kept: list[dict[str, Any]] = []
+        deleted = 0
+        for doc in self.docs:
+            if _matches_filter(doc, query):
+                deleted += 1
+            else:
+                kept.append(doc)
+        self.docs = kept
+        return _UpdateResult(deleted, deleted)
+
 
 def make_mock_db() -> dict[str, InMemoryAsyncCollection]:
     return {
@@ -311,6 +336,9 @@ def make_mock_db() -> dict[str, InMemoryAsyncCollection]:
         "google_drive_connections": InMemoryAsyncCollection([(("userId",), False)]),
         "google_drive_file_cache": InMemoryAsyncCollection([(("fileId", "ownerUserId"), True)]),
         "playback_sessions": InMemoryAsyncCollection([(("sessionId",), False)]),
+        "public_drive_collections": InMemoryAsyncCollection([(("normalizedFolderId",), False)]),
+        "public_drive_items": InMemoryAsyncCollection([(("collectionId", "driveFileId"), True)]),
+        "public_drive_reports": InMemoryAsyncCollection([]),
     }
 
 

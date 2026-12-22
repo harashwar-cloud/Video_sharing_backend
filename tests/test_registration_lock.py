@@ -264,7 +264,8 @@ def test_google_only_signup_allowed_while_email_locked_and_can_be_disabled(lock_
     )
     assert created_admin_req.status_code == 200
     assert created_admin_req.json()["isNewUser"] is True
-    assert created_admin_req.json()["requestedAccountType"] == "ADMIN"
+    assert created_admin_req.json()["role"] == "ROLE_USER"
+    assert created_admin_req.json()["isTeamMember"] is False
 
     # Seed existing Google Viewer, existing Google Admin & unlinked local password user
     import asyncio
@@ -389,7 +390,8 @@ async def test_existing_admin_viewer_login_rooms_and_pending_verification_work_w
         "/api/auth/login",
         json={"identifier": "lock_viewer", "password": "Viewer!Pass123", "expectedRole": "ROLE_ADMIN"},
     )
-    assert viewer_as_admin.status_code == 403
+    assert viewer_as_admin.status_code == 200
+    assert viewer_as_admin.json()["isTeamMember"] is False
 
     viewer_login = client.post(
         "/api/auth/login",

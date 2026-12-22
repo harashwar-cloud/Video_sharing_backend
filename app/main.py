@@ -62,7 +62,12 @@ from .repositories import (
     PERMISSION_STANDARD,
     PermissionAuditRepository,
     PlaybackSessionRepository,
+    PublicDriveCollectionRepository,
+    PublicDriveItemRepository,
+    PublicDriveReportRepository,
     ROOM_FULL_ACCESS_CAPABILITIES,
+    ROOM_ROLE_ADMIN,
+    ROOM_ROLE_VIEWER,
     RoomMembershipRepository,
     RoomRepository,
     UserRepository,
@@ -72,6 +77,8 @@ from .repositories import (
     format_iso_utc,
     is_playable_video_doc,
     normalize_email,
+    normalize_room_role_value,
+    resolve_effective_room_role,
     utc_now,
 )
 from .routes.otp import (
@@ -80,6 +87,8 @@ from .routes.otp import (
     execute_otp_resend,
     execute_otp_verify,
 )
+from .routes.public_library import build_public_library_router
+from .services.public_drive_service import sign_public_stream_grant
 from .services.email_service import (
     EmailConfigurationError,
     EmailDeliveryError,
@@ -501,6 +510,8 @@ import bcrypt
 # Auto-create tables on startup
 import logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("movbee")
 
 Base.metadata.create_all(bind=engine)
@@ -965,6 +976,8 @@ _verify_ip_flood_limiter = SlidingWindowRateLimiter(max_attempts=60, window_seco
 _link_rate_limiter = SlidingWindowRateLimiter(max_attempts=8, window_seconds=300)
 _link_ip_flood_limiter = SlidingWindowRateLimiter(max_attempts=50, window_seconds=300)
 _room_join_rate_limiter = SlidingWindowRateLimiter(max_attempts=10, window_seconds=300)
+_public_library_write_rate_limiter = SlidingWindowRateLimiter(max_attempts=15, window_seconds=600)
+_public_library_read_rate_limiter = SlidingWindowRateLimiter(max_attempts=180, window_seconds=60)
 
 
 def reset_security_rate_limiters() -> None:
@@ -976,6 +989,8 @@ def reset_security_rate_limiters() -> None:
         _link_rate_limiter,
         _link_ip_flood_limiter,
         _room_join_rate_limiter,
+        _public_library_write_rate_limiter,
+        _public_library_read_rate_limiter,
     ):
         lim._buckets.clear()
     reset_otp_verify_limiters()
@@ -1021,8 +1036,22 @@ class AdminAuthorizationCreateRequest(BaseModel):
 
 
 class RoomPermissionUpdateRequest(BaseModel):
-    permissionLevel: str
-    canManageParticipants: Optional[bool] = False
+    roomRole: Optional[str] = None
+    permissionLevel: Optional[str] = None
+    canManageParticipants: Optional[bool] = None
+
+
+class RoomRoleUpdateRequest(BaseModel):
+    roomRole: str
+
+
+class RoomSettingsUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    chatLocked: Optional[bool] = None
+
+
+class RoomChatModerationRequest(BaseModel):
+    muted: bool
 
 
 class RoomLocationSharingRequest(BaseModel):
@@ -1197,6 +1226,7 @@ async def serialize_room_async(
     viewer_user_id: Optional[str] = None,
     preloaded_video: Any = _UNSET,
     preloaded_creator: Any = _UNSET,
+    preloaded_membership: Any = _UNSET,
 ) -> Optional[dict]:
     """Serialize a MongoDB room document cleanly from MongoDB collections."""
     if not room_doc:
@@ -1214,6 +1244,25 @@ async def serialize_room_async(
             int(room_doc["currentVideoLegacyId"])
         )
 
+    current_video_payload: dict[str, Any] | None = None
+    if current_video_doc is None and room_doc.get("currentPublicLibraryItemId") is not None and mongo_db is not None:
+        pub_item_doc = await PublicDriveItemRepository(mongo_db).get_by_id(
+            room_doc["currentPublicLibraryItemId"]
+        )
+        if pub_item_doc is not None:
+            grant = (
+                sign_public_stream_grant(
+                    item_id=str(pub_item_doc["_id"]),
+                    user_id=str(viewer_user_id),
+                )
+                if viewer_user_id and pub_item_doc.get("category") == "video" and pub_item_doc.get("available", True)
+                else None
+            )
+            current_video_payload = PublicDriveItemRepository.serialize_item(
+                pub_item_doc,
+                stream_grant=grant,
+            )
+
     creator_doc = None
     if preloaded_creator is not _UNSET:
         creator_doc = preloaded_creator
@@ -1223,6 +1272,7 @@ async def serialize_room_async(
     payload = RoomRepository.serialize_room(
         room_doc,
         current_video_doc=current_video_doc,
+        current_video_payload=current_video_payload,
         creator_doc=creator_doc,
         include_playback_state=include_playback_state,
     )
@@ -1240,28 +1290,35 @@ async def serialize_room_async(
 
     if payload is not None and viewer_username:
         is_owner = bool(viewer_user_id and RoomRepository.is_creator(room_doc, viewer_user_id))
-        if is_owner:
-            payload["myRoomPermission"] = "OWNER"
-            payload["canControlPlayback"] = True
-            payload["canManageParticipants"] = True
-        elif mongo_db is not None:
-            membership_doc = await RoomMembershipRepository(mongo_db).get_membership(
-                room_code=room_doc["code"], username=viewer_username
-            )
-            is_full = bool(
-                membership_doc
-                and bool(membership_doc.get("active", True))
-                and (membership_doc.get("permissionLevel") or "").upper() == PERMISSION_FULL_ACCESS
-            )
-            payload["myRoomPermission"] = PERMISSION_FULL_ACCESS if is_full else PERMISSION_STANDARD
-            payload["canControlPlayback"] = is_full
-            payload["canManageParticipants"] = bool(
-                is_full and membership_doc.get("canManageParticipants", False)
-            )
+        if preloaded_membership is not _UNSET:
+            membership_doc = preloaded_membership
         else:
-            payload["myRoomPermission"] = PERMISSION_STANDARD
-            payload["canControlPlayback"] = False
-            payload["canManageParticipants"] = False
+            membership_doc = None
+            if not is_owner and mongo_db is not None:
+                membership_doc = await RoomMembershipRepository(mongo_db).get_membership(
+                    room_code=room_doc["code"], username=viewer_username
+                )
+        if membership_doc is not None and not bool(membership_doc.get("active", True)):
+            membership_doc = None
+        if is_owner or membership_doc is not None:
+            room_role = resolve_effective_room_role(membership_doc, is_creator=is_owner)
+        else:
+            room_role = None
+        is_room_admin = room_role == ROOM_ROLE_ADMIN
+        payload["myRoomRole"] = room_role
+        payload["isCreator"] = is_owner
+        payload["myRoomPermission"] = (
+            "OWNER"
+            if is_owner
+            else (PERMISSION_FULL_ACCESS if is_room_admin else PERMISSION_STANDARD)
+        )
+        payload["canControlPlayback"] = is_room_admin
+        payload["canManageParticipants"] = is_room_admin
+        payload["canManageSettings"] = is_room_admin
+        payload["canModerateChat"] = is_room_admin
+        payload["myChatMuted"] = bool(
+            not is_room_admin and membership_doc and membership_doc.get("chatMuted", False)
+        )
         payload["fullAccessCapabilities"] = list(ROOM_FULL_ACCESS_CAPABILITIES)
     return payload
 
@@ -1394,51 +1451,81 @@ async def require_room_creator_async(room_code: str, user: dict) -> dict:
     return room_doc
 
 
-async def require_room_controller_async(room_code: str, user: dict) -> dict:
-    """Allow room owner OR an active room member granted room-level FULL_ACCESS."""
-    room_doc = await ensure_room_membership_async(room_code, user["username"])
+async def require_room_admin_async(room_code: str, user: dict) -> dict:
+    """Allow only the room creator or an active ROOM_ADMIN member of that specific room."""
+    room_doc = await ensure_room_membership_async(
+        room_code, user["username"], verified_user_id=user["mongoId"]
+    )
     if RoomRepository.is_creator(room_doc, user["mongoId"]):
         return room_doc
     mongo_db = get_mongo_database()
-    if mongo_db is not None and await RoomMembershipRepository(mongo_db).has_full_access(
-        room_code=room_code, username=user["username"]
+    if mongo_db is not None and await RoomMembershipRepository(mongo_db).is_room_admin(
+        room_code=room_doc["code"], username=user["username"]
     ):
         return room_doc
     raise HTTPException(
         status_code=403,
-        detail="Only the room host or a member with Full Access can control playback and queue.",
+        detail="Only an authorized Room Admin can perform this action.",
     )
+
+
+async def require_room_controller_async(room_code: str, user: dict) -> dict:
+    """Allow room owner OR an active ROOM_ADMIN member of that room to manage media/playback."""
+    return await require_room_admin_async(room_code, user)
 
 
 async def require_room_permission_manager_async(room_code: str, user: dict) -> dict:
-    """Only the room owner can grant or revoke Full Access."""
-    return await require_room_creator_async(room_code, user)
+    """Allow any authorized ROOM_ADMIN of that room to grant/revoke ROOM_ADMIN on non-creator members."""
+    return await require_room_admin_async(room_code, user)
 
 
 async def require_room_participant_remover_async(room_code: str, user: dict) -> tuple[dict, bool]:
-    """Allow room owner OR an active Full Access member explicitly granted participant management."""
-    room_doc = await ensure_room_membership_async(room_code, user["username"])
+    """Allow any authorized ROOM_ADMIN of that room to remove non-creator participants."""
+    room_doc = await require_room_admin_async(room_code, user)
     is_owner = RoomRepository.is_creator(room_doc, user["mongoId"])
-    if is_owner:
-        return room_doc, True
-    mongo_db = get_mongo_database()
-    if mongo_db is not None and await RoomMembershipRepository(mongo_db).can_manage_participants(
-        room_code=room_code, username=user["username"]
-    ):
-        return room_doc, False
-    raise HTTPException(
-        status_code=403,
-        detail="Only the room owner or an authorized Full Access member can remove participants.",
-    )
+    return room_doc, is_owner
 
 
 async def has_room_full_access_async(room_code: str, username: str) -> bool:
     mongo_db = get_mongo_database()
     if mongo_db is None:
         return False
-    return await RoomMembershipRepository(mongo_db).has_full_access(
+    room_doc = await RoomRepository(mongo_db).get_by_code(room_code)
+    if room_doc and (room_doc.get("creator") or {}).get("username") == username:
+        return True
+    return await RoomMembershipRepository(mongo_db).is_room_admin(
         room_code=room_code, username=username
     )
+
+
+async def _user_can_access_video_or_room(
+    mongo_db,
+    vdoc: dict[str, Any],
+    *,
+    user: dict,
+    accessible_rooms: set[str],
+) -> bool:
+    if VideoRepository.can_user_access_video(
+        vdoc,
+        user_id=user["mongoId"],
+        accessible_room_codes=accessible_rooms,
+    ):
+        return True
+    if not accessible_rooms or mongo_db is None:
+        return False
+    target_oid = vdoc.get("_id")
+    target_legacy = vdoc.get("legacyId")
+    query: dict[str, Any] = {"code": {"$in": list(accessible_rooms)}, "active": True}
+    or_clauses: list[dict[str, Any]] = []
+    if target_oid is not None:
+        or_clauses.append({"currentVideoId": target_oid})
+    if target_legacy is not None:
+        or_clauses.append({"currentVideoLegacyId": int(target_legacy)})
+    if not or_clauses:
+        return False
+    query["$or"] = or_clauses
+    matched_room = await RoomRepository(mongo_db).collection.find_one(query, {"_id": 1})
+    return matched_room is not None
 
 
 async def get_active_members_async(room_code: str) -> set[str]:
@@ -1607,9 +1694,9 @@ async def _register_pending_account_with_otp(
             req.confirmPassword or "",
             req.fullName,
         )
-        requested_type = _normalize_account_type(req.accountType)
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"success": False, "code": "INVALID_INPUT", "message": str(exc)})
+    requested_type = "VIEWER"
 
     mongo_db = get_mongo_database()
     if mongo_db is None:
@@ -1777,10 +1864,6 @@ async def _register_pending_account_with_otp(
             err_body["retryAfter"] = retry_after
         return JSONResponse(status_code=503, content=err_body)
 
-    has_invite = False
-    if requested_type == "ADMIN":
-        has_invite = (await AdminAuthorizationRepository(mongo_db).get_valid_pending_for_email(norm_email)) is not None
-    pending_status = "PENDING" if (requested_type == "ADMIN" and not has_invite) else None
     return {
         "success": True,
         "code": "OTP_SENT",
@@ -1789,8 +1872,8 @@ async def _register_pending_account_with_otp(
         "maskedEmail": outcome.masked_email,
         "username": clean_username,
         "fullName": user_doc.get("fullName"),
-        "accountType": requested_type,
-        "adminRequestStatus": pending_status,
+        "accountType": "STANDARD",
+        "adminRequestStatus": None,
         "pendingToken": pending_token,
         "expiresInSeconds": outcome.expires_in_seconds,
         "resendCooldownSeconds": outcome.resend_cooldown_seconds,
@@ -1841,6 +1924,18 @@ app.include_router(
         register_from_payload_fn=_register_pending_account_with_otp,
     )
 )
+app.include_router(
+    build_public_library_router(
+        get_mongo_db_fn=lambda: get_mongo_database(),
+        get_current_user=get_current_user,
+        require_team_member=require_team_member,
+        verify_jwt_fn=verify_jwt,
+        get_user_by_username_fn=lambda db, uname: UserRepository(db).get_by_username(uname),
+        write_rate_limiter=_public_library_write_rate_limiter,
+        read_rate_limiter=_public_library_read_rate_limiter,
+        extract_client_ip_fn=_extract_client_ip,
+    )
+)
 
 
 @app.post("/api/auth/login")
@@ -1882,12 +1977,7 @@ async def login(req: LoginRequest, request: Request):
     if not bool(user_doc.get("active", True)):
         raise HTTPException(status_code=401, detail="Your account is inactive. Please contact an Admin.")
 
-    actual_role = user_doc.get("role") or "ROLE_VIEWER"
-    if _normalize_requested_login_role(req.expectedRole) == "ADMIN" and actual_role != "ROLE_ADMIN":
-        raise HTTPException(
-            status_code=403,
-            detail="Admin access denied. This account does not have Admin permissions.",
-        )
+    actual_role = user_doc.get("role") or "ROLE_USER"
 
     _cache_user_summary(user_doc)
     token = create_jwt(user_doc["username"])
@@ -1898,8 +1988,6 @@ async def login(req: LoginRequest, request: Request):
         "fullName": user_doc.get("fullName") or user_doc.get("displayName"),
         "role": actual_role,
         "isTeamMember": bool(user_doc.get("isTeamMember", False)),
-        "requestedAccountType": user_doc.get("requestedAccountType") or ("ADMIN" if actual_role == "ROLE_ADMIN" else "VIEWER"),
-        "adminRequestStatus": user_doc.get("adminRequestStatus"),
     }
 
 
@@ -1913,13 +2001,6 @@ def _build_google_username_base(email: str, display_name: str) -> str:
 
 @app.post("/api/auth/google")
 async def google_sign_in(req: GoogleAuthRequest):
-    requested_type = None
-    if req.accountType is not None:
-        try:
-            requested_type = _normalize_account_type(req.accountType)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-
     credential = (req.credential or req.idToken or "").strip()
     try:
         identity = await verify_google_id_token(credential)
@@ -1932,20 +2013,13 @@ async def google_sign_in(req: GoogleAuthRequest):
     if mongo_db is None:
         raise HTTPException(status_code=503, detail="Database is unavailable")
     repo = UserRepository(mongo_db)
-    audit_repo = PermissionAuditRepository(mongo_db)
-    requested_mode = None if requested_type is not None else _normalize_requested_login_role(req.expectedRole)
 
-    # Case B & D: Returning user identified by immutable verified Google sub always retains their stored role
+    # Case B & D: Returning user identified by immutable verified Google sub preserves account & team status
     by_sub = await repo.get_by_google_sub(identity.sub)
     if by_sub is not None:
         if not bool(by_sub.get("active", True)):
-            raise HTTPException(status_code=401, detail="Your account is inactive. Please contact an Admin.")
-        actual_role = by_sub.get("role") or "ROLE_VIEWER"
-        if requested_mode == "ADMIN" and actual_role != "ROLE_ADMIN":
-            raise HTTPException(
-                status_code=403,
-                detail="This Google account does not have Admin access.",
-            )
+            raise HTTPException(status_code=401, detail="Your account is inactive. Please contact Movbee support.")
+        actual_role = by_sub.get("role") or "ROLE_USER"
 
         _cache_user_summary(by_sub)
         token = create_jwt(by_sub["username"])
@@ -1956,8 +2030,6 @@ async def google_sign_in(req: GoogleAuthRequest):
             "fullName": by_sub.get("fullName") or by_sub.get("displayName"),
             "role": actual_role,
             "isTeamMember": bool(by_sub.get("isTeamMember", False)),
-            "requestedAccountType": by_sub.get("requestedAccountType") or ("ADMIN" if actual_role == "ROLE_ADMIN" else "VIEWER"),
-            "adminRequestStatus": None,
             "isNewUser": False,
         }
 
@@ -1980,36 +2052,24 @@ async def google_sign_in(req: GoogleAuthRequest):
                 },
             )
         if not bool(by_email.get("active", True)):
-            raise HTTPException(status_code=401, detail="Your account is inactive. Please contact an Admin.")
+            raise HTTPException(status_code=401, detail="Your account is inactive. Please contact Movbee support.")
         if not by_email.get("passwordHash"):
             raise HTTPException(status_code=409, detail="Existing account cannot be linked automatically.")
-        if requested_mode == "ADMIN" and (by_email.get("role") or "ROLE_VIEWER") != "ROLE_ADMIN":
-            raise HTTPException(
-                status_code=403,
-                detail="Admin access denied. This account does not have Admin permissions.",
-            )
 
         link_token = create_google_link_token(
             user_id=str(by_email["_id"]),
             google_sub=identity.sub,
             email=identity.email,
             display_name=identity.name,
-            account_type=requested_type,
+            account_type="VIEWER",
         )
         return {
             "requiresAccountLink": True,
             "linkToken": link_token,
             "email": identity.email,
             "username": by_email["username"],
-            "requestedAccountType": requested_type or (by_email.get("requestedAccountType") or "VIEWER"),
             "message": "An account with this email already exists. Enter your Movbee password to connect Google Sign-In.",
         }
-
-    if requested_mode == "ADMIN":
-        raise HTTPException(
-            status_code=403,
-            detail="No Admin account exists for this Google account.",
-        )
 
     if not is_google_registration_enabled():
         return build_registration_disabled_response(
@@ -2018,9 +2078,7 @@ async def google_sign_in(req: GoogleAuthRequest):
             else REGISTRATION_DISABLED_DETAIL
         )
 
-    effective_account_type = requested_type or "VIEWER"
-
-    # Case A: Brand new Google user -> always start as ROLE_USER unless a valid pending Admin invite is consumed.
+    # Case A: Brand new Google user always starts as a standard Movbee account (ROLE_USER, isTeamMember=False).
     import secrets as _secrets
 
     base_name = _build_google_username_base(identity.email, identity.name)
@@ -2041,7 +2099,6 @@ async def google_sign_in(req: GoogleAuthRequest):
                 full_name=identity.name or candidate,
                 display_name=identity.name or candidate,
                 google_sub=identity.sub,
-                requested_account_type=effective_account_type,
             )
             break
         except DuplicateResourceError:
@@ -2053,45 +2110,6 @@ async def google_sign_in(req: GoogleAuthRequest):
     if created_user is None:
         raise HTTPException(status_code=409, detail="Could not create a unique username. Please try again.")
 
-    if effective_account_type == "ADMIN" and (created_user.get("role") or "ROLE_USER") != "ROLE_ADMIN":
-        invite_doc = await AdminAuthorizationRepository(mongo_db).consume_pending_for_email(
-            email=identity.email,
-            accepted_by_user_id=created_user["_id"],
-            accepted_username=created_user["username"],
-        )
-        if invite_doc is not None:
-            inviter_name = invite_doc.get("invitedByUsername") or "invite"
-            created_user = (
-                await repo.grant_admin_role(
-                    created_user["_id"],
-                    granted_by_id=invite_doc["invitedByUserId"],
-                    granted_by_username=inviter_name,
-                )
-                or created_user
-            )
-            await audit_repo.record_event(
-                event_type="ADMIN_REGISTERED_GOOGLE",
-                actor_username=created_user["username"],
-                actor_user_id=created_user["_id"],
-                target_user_id=created_user["_id"],
-                target_username=created_user["username"],
-                target_email=identity.email,
-                permission_level="ROLE_ADMIN",
-                summary=f"{created_user['username']} activated invited Admin account with Google (invited by {inviter_name}).",
-            )
-        else:
-            created_user = await repo.request_admin_access(created_user["_id"]) or created_user
-            await audit_repo.record_event(
-                event_type="ADMIN_ACCESS_REQUESTED",
-                actor_username=created_user["username"],
-                actor_user_id=created_user["_id"],
-                target_user_id=created_user["_id"],
-                target_username=created_user["username"],
-                target_email=identity.email,
-                permission_level="PENDING",
-                summary=f"{created_user['username']} requested Admin access via Google Sign-In.",
-            )
-
     _cache_user_summary(created_user)
     token = create_jwt(created_user["username"])
     return {
@@ -2101,8 +2119,6 @@ async def google_sign_in(req: GoogleAuthRequest):
         "fullName": created_user.get("fullName") or created_user.get("displayName"),
         "role": created_user.get("role") or "ROLE_USER",
         "isTeamMember": bool(created_user.get("isTeamMember", False)),
-        "requestedAccountType": created_user.get("requestedAccountType") or "VIEWER",
-        "adminRequestStatus": created_user.get("adminRequestStatus"),
         "isNewUser": True,
     }
 
@@ -2155,13 +2171,6 @@ async def link_google_account(req: GoogleLinkRequest, request: Request):
 
     _link_rate_limiter.reset(rate_key)
 
-    actual_role = user_doc.get("role") or "ROLE_VIEWER"
-    if requested_type is None and _normalize_requested_login_role(req.expectedRole) == "ADMIN" and actual_role != "ROLE_ADMIN":
-        raise HTTPException(
-            status_code=403,
-            detail="Admin access denied. This account does not have Admin permissions.",
-        )
-
     target_sub = str(claims.get("sub") or "").strip()
     existing_sub = user_doc.get("googleSub")
     if existing_sub and existing_sub != target_sub:
@@ -2182,7 +2191,7 @@ async def link_google_account(req: GoogleLinkRequest, request: Request):
 
     _cache_user_summary(linked_user)
     token = create_jwt(linked_user["username"])
-    final_role = linked_user.get("role") or "ROLE_VIEWER"
+    final_role = linked_user.get("role") or "ROLE_USER"
     return {
         "token": token,
         "tokenType": "Bearer",
@@ -2190,8 +2199,6 @@ async def link_google_account(req: GoogleLinkRequest, request: Request):
         "fullName": linked_user.get("fullName") or linked_user.get("displayName"),
         "role": final_role,
         "isTeamMember": bool(linked_user.get("isTeamMember", False)),
-        "requestedAccountType": linked_user.get("requestedAccountType") or ("ADMIN" if final_role == "ROLE_ADMIN" else "VIEWER"),
-        "adminRequestStatus": None,
     }
 
 
@@ -2208,8 +2215,13 @@ async def get_current_user_profile(user: dict = Depends(get_current_user)):
     return profile
 
 @app.get("/api/admin/status")
-async def get_admin_status(user: dict = Depends(require_admin)):
-    return {"authorized": True, "username": user["username"], "role": user["role"]}
+async def get_admin_status(user: dict = Depends(require_team_member)):
+    return {
+        "authorized": True,
+        "username": user["username"],
+        "role": user["role"],
+        "isTeamMember": True,
+    }
 
 
 @app.get("/api/admin/users")
@@ -2410,25 +2422,12 @@ async def revoke_admin_authorization(
 @app.get("/api/admin/permission-history")
 async def get_permission_history(
     roomCode: Optional[str] = Query(None),
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_team_member),
 ):
     mongo_db = get_mongo_database()
     if mongo_db is None:
         raise HTTPException(status_code=503, detail="Database is unavailable")
     norm_room = roomCode.strip().upper() if roomCode and roomCode.strip() else None
-    is_team = user.get("role") == "ROLE_ADMIN" and bool(user.get("isTeamMember", False))
-    if not norm_room:
-        if not is_team:
-            raise HTTPException(status_code=403, detail="Movbee internal team privileges required")
-    elif not is_team:
-        room_doc = await RoomRepository(mongo_db).get_by_code(norm_room)
-        if not room_doc:
-            raise HTTPException(status_code=404, detail="Room not found")
-        if not RoomRepository.is_creator(room_doc, user["mongoId"]):
-            raise HTTPException(
-                status_code=403,
-                detail="Only the room creator or Movbee internal team can view room permission history.",
-            )
     events = await PermissionAuditRepository(mongo_db).list_recent(room_code=norm_room)
     return {"events": events}
 
@@ -2480,7 +2479,7 @@ async def upload_video(
     file: UploadFile = File(...),
     title: str = Form(...),
     description: Optional[str] = Form(None),
-    user: dict = Depends(require_admin),
+    user: dict = Depends(get_current_user),
 ):
     mongo_db = get_mongo_database()
     if mongo_db is None:
@@ -2589,7 +2588,7 @@ async def upload_video(
 @app.post("/api/videos/upload-url")
 async def request_signed_video_upload_url(
     req: SignedVideoUploadInitRequest,
-    user: dict = Depends(require_admin),
+    user: dict = Depends(get_current_user),
 ):
     if not is_gcs_enabled():
         raise HTTPException(
@@ -2653,7 +2652,7 @@ async def request_signed_video_upload_url(
 async def complete_signed_video_upload(
     req: SignedVideoUploadCompleteRequest,
     request: Request,
-    user: dict = Depends(require_admin),
+    user: dict = Depends(get_current_user),
 ):
     mongo_db = get_mongo_database()
     if mongo_db is None:
@@ -2734,7 +2733,7 @@ async def complete_signed_video_upload(
 
 
 @app.post("/api/videos/local-metadata")
-async def create_local_video_metadata(req: LocalVideoMetadataRequest, user: dict = Depends(require_admin)):
+async def create_local_video_metadata(req: LocalVideoMetadataRequest, user: dict = Depends(get_current_user)):
     safe_file_name = _validate_video_filename_and_extension(req.fileName)
     mongo_db = get_mongo_database()
     if mongo_db is None:
@@ -2786,10 +2785,11 @@ async def get_video(video_id: str, user: dict = Depends(get_current_user)):
     if not vdoc:
         raise HTTPException(status_code=404, detail="Video not found")
     accessible_rooms = await _get_accessible_room_codes_for_user(mongo_db, user)
-    if not VideoRepository.can_user_access_video(
+    if not await _user_can_access_video_or_room(
+        mongo_db,
         vdoc,
-        user_id=user["mongoId"],
-        accessible_room_codes=accessible_rooms,
+        user=user,
+        accessible_rooms=accessible_rooms,
     ):
         raise HTTPException(status_code=403, detail="You do not have permission to access this video.")
     if not is_playable_video_doc(vdoc):
@@ -2797,18 +2797,11 @@ async def get_video(video_id: str, user: dict = Depends(get_current_user)):
             status_code=415,
             detail="This file is not a supported video format for room playback.",
         )
-    accessible_rooms = await _get_accessible_room_codes_for_user(mongo_db, user)
-    if not VideoRepository.can_user_access_video(
-        vdoc,
-        user_id=user["mongoId"],
-        accessible_room_codes=accessible_rooms,
-    ):
-        raise HTTPException(status_code=403, detail="You do not have permission to access this video.")
     return VideoRepository.serialize_video(vdoc)
 
 
 @app.delete("/api/videos/{video_id}")
-async def delete_video(video_id: str, user: dict = Depends(require_admin)):
+async def delete_video(video_id: str, user: dict = Depends(get_current_user)):
     mongo_db = get_mongo_database()
     if mongo_db is None:
         raise HTTPException(status_code=503, detail="MongoDB video database is unavailable")
@@ -2817,8 +2810,9 @@ async def delete_video(video_id: str, user: dict = Depends(require_admin)):
     if not existing:
         raise HTTPException(status_code=404, detail="Video not found")
     owner_id = str(existing.get("ownerUserId") or "")
-    if owner_id and owner_id != user["mongoId"] and not bool(user.get("isTeamMember", False)):
-        raise HTTPException(status_code=403, detail="Only the owner or Movbee team can delete this video.")
+    is_team = user.get("role") == "ROLE_ADMIN" and bool(user.get("isTeamMember", False))
+    if (not owner_id or owner_id != user["mongoId"]) and not is_team:
+        raise HTTPException(status_code=403, detail="Only the video owner or Movbee team can delete this video.")
     vdoc = await repo.delete_video(video_id)
     if not vdoc:
         raise HTTPException(status_code=404, detail="Video not found")
@@ -2901,10 +2895,11 @@ async def stream_video(video_id: str, request: Request, user: dict = Depends(get
     if not vdoc:
         raise HTTPException(status_code=404, detail="Video not found")
     accessible_rooms = await _get_accessible_room_codes_for_user(mongo_db, user)
-    if not VideoRepository.can_user_access_video(
+    if not await _user_can_access_video_or_room(
+        mongo_db,
         vdoc,
-        user_id=user["mongoId"],
-        accessible_room_codes=accessible_rooms,
+        user=user,
+        accessible_rooms=accessible_rooms,
     ):
         raise HTTPException(status_code=403, detail="You do not have permission to access this video.")
     source = vdoc.get("source")
@@ -3022,7 +3017,7 @@ async def create_room(req: RoomRequest, user: dict = Depends(get_current_user)):
                 name=req.name,
                 creator_id=user["mongoId"],
                 creator_username=user["username"],
-                creator_role=user["role"],
+                creator_role="ROOM_ADMIN",
                 is_password_protected=has_password,
                 password_hash=password_hash,
                 active=True,
@@ -3040,6 +3035,8 @@ async def create_room(req: RoomRequest, user: dict = Depends(get_current_user)):
             room_code=room_doc["code"],
             user_id=user["mongoId"],
             username=user["username"],
+            room_role=ROOM_ROLE_ADMIN,
+            ensure_role=True,
         )
     except Exception as exc:
         logger.error("Failed to create creator membership for room %s; rolling back room", room_doc["code"])
@@ -3098,6 +3095,13 @@ async def get_all_rooms(user: dict = Depends(get_current_user)):
                 videos_by_legacy_id[int(vdoc["legacyId"])] = vdoc
 
     creators_by_id = await UserRepository(mongo_db).get_by_ids(creator_ids) if creator_ids else {}
+    my_memberships = {
+        str(m["roomCode"]).upper(): m
+        async for m in RoomMembershipRepository(mongo_db).collection.find(
+            {"username": user["username"], "active": True}
+        )
+        if m.get("roomCode")
+    }
 
     serialized: list[dict] = []
     for doc in room_docs:
@@ -3108,12 +3112,16 @@ async def get_all_rooms(user: dict = Depends(get_current_user)):
             vid_doc = videos_by_legacy_id.get(int(doc["currentVideoLegacyId"]))
 
         c_doc = creators_by_id.get(str(doc.get("creatorId"))) if doc.get("creatorId") is not None else None
+        m_doc = my_memberships.get(str(doc.get("code") or "").upper())
         serialized.append(
             await serialize_room_async(
                 doc,
                 mongo_db,
+                viewer_username=user["username"],
+                viewer_user_id=user["mongoId"],
                 preloaded_video=vid_doc,
                 preloaded_creator=c_doc,
+                preloaded_membership=m_doc,
             )
         )
     return serialized
@@ -3139,11 +3147,11 @@ async def join_room(
     if not bool(room_doc.get("active", True)):
         raise HTTPException(status_code=410, detail="Room session has ended")
 
+    is_creator = RoomRepository.is_creator(room_doc, user["mongoId"])
     client_ip = _extract_client_ip(request)
     join_rate_key = f"{client_ip}:{user['username']}:{room_doc['code']}"
     if bool(room_doc.get("isPasswordProtected", False)):
         # Only the authenticated MongoDB room creator (by creatorId ObjectId) may bypass the room password.
-        is_creator = RoomRepository.is_creator(room_doc, user["mongoId"])
         if not is_creator:
             supplied_password = req.password if req is not None else None
             if supplied_password is None or supplied_password == "":
@@ -3182,16 +3190,18 @@ async def join_room(
         room_code=room_doc["code"],
         user_id=user["mongoId"],
         username=user["username"],
+        room_role=ROOM_ROLE_ADMIN if is_creator else ROOM_ROLE_VIEWER,
+        ensure_role=is_creator,
     )
     # Sync browser control full-access set cleanly on join
     membership_doc = await membership_repo.get_membership(room_code=room_doc["code"], username=user["username"])
-    is_full = bool(
-        membership_doc
-        and bool(membership_doc.get("active", True))
-        and (membership_doc.get("permissionLevel") or "").upper() == PERMISSION_FULL_ACCESS
+    eff_role = resolve_effective_room_role(membership_doc, is_creator=is_creator)
+    is_room_admin = bool(
+        is_creator
+        or (membership_doc and bool(membership_doc.get("active", True)) and eff_role == ROOM_ROLE_ADMIN)
     )
     host_username = (room_doc.get("creator") or {}).get("username") or ""
-    await browser_control_plane.set_full_access_user(room_doc["code"], host_username, user["username"], is_full)
+    await browser_control_plane.set_full_access_user(room_doc["code"], host_username, user["username"], is_room_admin)
     await _broadcast_room_state(
         room_doc,
         mongo_db,
@@ -3249,11 +3259,10 @@ async def _build_room_member_roster(room_doc: dict, mongo_db) -> list[dict]:
             continue
         seen.add(uname)
         udoc = users_by_name.get(uname)
-        acc_role = (udoc.get("role") if udoc else None) or "ROLE_VIEWER"
         is_owner = RoomRepository.is_creator(room_doc, mdoc.get("userId")) or uname == creator_username
-        level = "OWNER" if is_owner else ((mdoc.get("permissionLevel") or PERMISSION_STANDARD).upper())
-        if level not in {"OWNER", PERMISSION_FULL_ACCESS, PERMISSION_STANDARD}:
-            level = PERMISSION_STANDARD
+        room_role = resolve_effective_room_role(mdoc, is_creator=is_owner)
+        is_room_admin = room_role == ROOM_ROLE_ADMIN
+        level = "OWNER" if is_owner else (PERMISSION_FULL_ACCESS if is_room_admin else PERMISSION_STANDARD)
         is_online = uname in online_members
         sharing_enabled = bool(mdoc.get("locationSharingEnabled", False))
         raw_loc = room_locs.get(uname) if sharing_enabled else None
@@ -3273,8 +3282,10 @@ async def _build_room_member_roster(room_doc: dict, mongo_db) -> list[dict]:
                 "username": uname,
                 "userId": str(mdoc.get("userId") or (udoc.get("_id") if udoc else "")),
                 "fullName": full_name or uname,
-                "accountRole": acc_role,
-                "accountTypeLabel": "Admin" if acc_role == "ROLE_ADMIN" else "Viewer",
+                "roomRole": room_role,
+                "isRoomAdmin": is_room_admin,
+                "roomRoleLabel": "Room Admin" if is_room_admin else "Room Viewer",
+                "accountTypeLabel": "Room Admin" if is_room_admin else "Room Viewer",
                 "isCreator": is_owner,
                 "online": is_online,
                 "connectionStatus": "ACTIVE" if is_online else "OFFLINE",
@@ -3285,15 +3296,17 @@ async def _build_room_member_roster(room_doc: dict, mongo_db) -> list[dict]:
                 ),
                 "permissionLevel": level,
                 "permissionLabel": (
-                    "Authorized Administrative Access"
-                    if acc_role == "ROLE_ADMIN" and is_owner
-                    else "Full Room Access"
-                    if level in {"OWNER", PERMISSION_FULL_ACCESS}
-                    else "Standard Room Access"
+                    "Room Owner"
+                    if is_owner
+                    else "Room Admin"
+                    if is_room_admin
+                    else "Room Viewer"
                 ),
-                "hasFullAccess": is_owner or level == PERMISSION_FULL_ACCESS,
-                "canManageParticipants": is_owner
-                or bool(level == PERMISSION_FULL_ACCESS and mdoc.get("canManageParticipants", False)),
+                "hasFullAccess": is_room_admin,
+                "canManageParticipants": is_room_admin,
+                "canManageSettings": is_room_admin,
+                "canModerateChat": is_room_admin,
+                "chatMuted": bool(not is_room_admin and mdoc.get("chatMuted", False)),
                 "grantedBy": mdoc.get("grantedBy"),
                 "grantedAt": format_iso_utc(mdoc.get("grantedAt")),
             }
@@ -3301,7 +3314,6 @@ async def _build_room_member_roster(room_doc: dict, mongo_db) -> list[dict]:
 
     if creator_username and creator_username not in seen:
         c_doc = users_by_name.get(creator_username)
-        acc_role = (c_doc.get("role") if c_doc else None) or "ROLE_ADMIN"
         is_online = creator_username in online_members
         full_name = (c_doc.get("fullName") or c_doc.get("displayName")) if c_doc else None
         roster.insert(
@@ -3310,8 +3322,10 @@ async def _build_room_member_roster(room_doc: dict, mongo_db) -> list[dict]:
                 "username": creator_username,
                 "userId": str((c_doc.get("_id") if c_doc else None) or room_doc.get("creatorId") or ""),
                 "fullName": full_name or creator_username,
-                "accountRole": acc_role,
-                "accountTypeLabel": "Admin" if acc_role == "ROLE_ADMIN" else "Viewer",
+                "roomRole": ROOM_ROLE_ADMIN,
+                "isRoomAdmin": True,
+                "roomRoleLabel": "Room Admin",
+                "accountTypeLabel": "Room Admin",
                 "isCreator": True,
                 "online": is_online,
                 "connectionStatus": "ACTIVE" if is_online else "OFFLINE",
@@ -3319,9 +3333,12 @@ async def _build_room_member_roster(room_doc: dict, mongo_db) -> list[dict]:
                 "approximateLocation": None,
                 "lastActivityAt": format_iso_utc(room_doc.get("updatedAt") or room_doc.get("createdAt")),
                 "permissionLevel": "OWNER",
-                "permissionLabel": "Authorized Administrative Access" if acc_role == "ROLE_ADMIN" else "Full Room Access",
+                "permissionLabel": "Room Owner",
                 "hasFullAccess": True,
                 "canManageParticipants": True,
+                "canManageSettings": True,
+                "canModerateChat": True,
+                "chatMuted": False,
                 "grantedBy": None,
                 "grantedAt": None,
             },
@@ -3570,8 +3587,6 @@ async def _execute_remove_room_member(
     target_doc = await UserRepository(mongo_db).get_by_username(clean_target)
     if target_doc is None:
         raise HTTPException(status_code=404, detail="User not found.")
-    if (target_doc.get("role") or "") == "ROLE_ADMIN":
-        raise HTTPException(status_code=400, detail="Cannot remove an administrator from the room.")
 
     membership_repo = RoomMembershipRepository(mongo_db)
     deactivated = await membership_repo.deactivate_membership(
@@ -3867,13 +3882,14 @@ async def remove_room_member(
     }
 
 
-@app.post("/api/rooms/{code}/members/{target_username}/permissions")
-async def update_room_member_permissions(
+async def _apply_room_role_change(
     code: str,
     target_username: str,
-    req: RoomPermissionUpdateRequest,
-    user: dict = Depends(get_current_user),
-):
+    requested_role_or_level: str,
+    *,
+    user: dict,
+    can_manage_participants: Optional[bool] = None,
+) -> dict:
     room_doc = await require_room_permission_manager_async(code, user)
     mongo_db = get_mongo_database()
     if mongo_db is None:
@@ -3882,38 +3898,43 @@ async def update_room_member_permissions(
     clean_target = target_username.strip()
     creator_username = (room_doc.get("creator") or {}).get("username") or ""
     if not clean_target or clean_target == creator_username or clean_target == user["username"]:
-        raise HTTPException(status_code=400, detail="Cannot change permissions for the room owner or yourself.")
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot change room role for the room owner or yourself.",
+        )
 
-    norm_level = (req.permissionLevel or "").strip().upper()
-    if norm_level not in {PERMISSION_STANDARD, PERMISSION_FULL_ACCESS}:
-        raise HTTPException(status_code=400, detail="Invalid room permission level.")
+    try:
+        norm_role = normalize_room_role_value(requested_role_or_level)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid room role. Choose ROOM_ADMIN or ROOM_VIEWER.") from exc
 
     membership_repo = RoomMembershipRepository(mongo_db)
     target_user_doc = await UserRepository(mongo_db).get_by_username(clean_target)
     if target_user_doc is None:
         raise HTTPException(status_code=404, detail="Target user not found.")
 
-    updated_membership = await membership_repo.set_room_permission(
+    is_room_admin = norm_role == ROOM_ROLE_ADMIN
+    norm_level = PERMISSION_FULL_ACCESS if is_room_admin else PERMISSION_STANDARD
+    updated_membership = await membership_repo.set_room_role(
         room_code=room_doc["code"],
         target_username=clean_target,
-        permission_level=norm_level,
+        room_role=norm_role,
         granted_by_id=user["mongoId"],
         granted_by_username=user["username"],
-        can_manage_participants=bool(req.canManageParticipants) if norm_level == PERMISSION_FULL_ACCESS else False,
+        can_manage_participants=can_manage_participants,
     )
     if updated_membership is None:
         raise HTTPException(status_code=404, detail="User is not an active member of this room.")
 
-    has_full = norm_level == PERMISSION_FULL_ACCESS
     await browser_control_plane.set_full_access_user(
-        room_doc["code"], creator_username, clean_target, has_full
+        room_doc["code"], creator_username, clean_target, is_room_admin
     )
 
-    event_type = "ROOM_FULL_ACCESS_GRANTED" if has_full else "ROOM_FULL_ACCESS_REVOKED"
+    event_type = "ROOM_ADMIN_GRANTED" if is_room_admin else "ROOM_ADMIN_REVOKED"
     summary_text = (
-        f"Full access granted to {clean_target} in room {room_doc['code']} by {user['username']}."
-        if has_full
-        else f"Full access removed from {clean_target} in room {room_doc['code']} by {user['username']}."
+        f"Room Admin role granted to {clean_target} in room {room_doc['code']} by {user['username']}."
+        if is_room_admin
+        else f"Room Admin role revoked from {clean_target} in room {room_doc['code']} by {user['username']}."
     )
     await PermissionAuditRepository(mongo_db).record_event(
         event_type=event_type,
@@ -3922,23 +3943,28 @@ async def update_room_member_permissions(
         target_user_id=target_user_doc["_id"],
         target_username=clean_target,
         room_code=room_doc["code"],
-        permission_level=norm_level,
+        permission_level=norm_role,
         summary=summary_text,
     )
 
+    msg_text = (
+        "Room Admin role has been granted."
+        if is_room_admin
+        else "Room Admin role has been revoked."
+    )
     event_payload = {
         "type": "ROOM_PERMISSION_UPDATED",
         "roomCode": room_doc["code"],
         "targetUsername": clean_target,
+        "roomRole": norm_role,
+        "isRoomAdmin": is_room_admin,
         "permissionLevel": norm_level,
-        "hasFullAccess": has_full,
+        "hasFullAccess": is_room_admin,
         "canManageParticipants": bool(updated_membership.get("canManageParticipants", False)),
+        "canManageSettings": is_room_admin,
+        "canModerateChat": is_room_admin,
         "grantedBy": user["username"],
-        "message": (
-            "Full access has been granted."
-            if has_full
-            else "Full access has been removed."
-        ),
+        "message": msg_text,
     }
     await room_manager.broadcast(
         f"/topic/room/{room_doc['code']}/permissions", json.dumps(event_payload)
@@ -3949,18 +3975,52 @@ async def update_room_member_permissions(
         event_type="ROOM_PERMISSION_UPDATED",
         actor_username=user["username"],
         target_username=clean_target,
-        message=event_payload["message"],
+        message=msg_text,
         extra={
+            "roomRole": norm_role,
+            "isRoomAdmin": is_room_admin,
             "permissionLevel": norm_level,
-            "hasFullAccess": has_full,
+            "hasFullAccess": is_room_admin,
         },
     )
     return {
         "member": RoomMembershipRepository.serialize_membership(updated_membership),
         "members": snapshot["members"],
         "statusCounts": snapshot["statusCounts"],
-        "message": event_payload["message"],
+        "message": msg_text,
     }
+
+
+@app.post("/api/rooms/{code}/members/{target_username}/role")
+async def update_room_member_role(
+    code: str,
+    target_username: str,
+    req: RoomRoleUpdateRequest,
+    user: dict = Depends(get_current_user),
+):
+    return await _apply_room_role_change(
+        code,
+        target_username,
+        req.roomRole,
+        user=user,
+    )
+
+
+@app.post("/api/rooms/{code}/members/{target_username}/permissions")
+async def update_room_member_permissions(
+    code: str,
+    target_username: str,
+    req: RoomPermissionUpdateRequest,
+    user: dict = Depends(get_current_user),
+):
+    requested_val = req.roomRole or req.permissionLevel or ""
+    return await _apply_room_role_change(
+        code,
+        target_username,
+        requested_val,
+        user=user,
+        can_manage_participants=req.canManageParticipants,
+    )
 
 
 @app.get("/api/rooms/{code}/analytics")
@@ -4003,6 +4063,86 @@ async def get_analytics(code: str, user: dict = Depends(get_current_user)):
     }
 
 
+class RoomSelectPublicLibraryVideoRequest(BaseModel):
+    itemId: str
+
+
+async def _activate_room_public_library_video(
+    code: str,
+    item_id: str,
+    user: dict,
+    mongo_db,
+):
+    room_repo = RoomRepository(mongo_db)
+    pub_doc = await PublicDriveItemRepository(mongo_db).get_by_id(item_id)
+    if not pub_doc:
+        raise HTTPException(status_code=404, detail="Video not found")
+    if pub_doc.get("category") != "video" or not bool(pub_doc.get("available", True)):
+        raise HTTPException(
+            status_code=415,
+            detail="This public library file is not available for video playback.",
+        )
+
+    updated_room = await room_repo.set_current_public_library_item_and_reset_playback(
+        code,
+        public_item_id=pub_doc["_id"],
+        updated_by_id=user["mongoId"],
+    )
+    serialized_room = await serialize_room_async(
+        updated_room,
+        mongo_db,
+        viewer_username=user["username"],
+        viewer_user_id=user["mongoId"],
+    )
+    # Never place Drive file IDs, URLs, or caller-specific playback grants in STOMP broadcasts
+    broadcast_video = PublicDriveItemRepository.serialize_item(pub_doc)
+    viewer_ready_db[code] = {}
+    vid_change_seq = _next_sync_seq(code)
+    room_playback_runtime[code] = {
+        "currentTime": 0.0,
+        "playing": False,
+        "playbackRate": 1.0,
+        "provider": "public_library",
+        "fileId": None,
+        "updatedAtMs": int(time.time() * 1000),
+        "syncSeq": vid_change_seq,
+        "controllerUsername": user["username"],
+    }
+    await room_manager.broadcast(
+        f"/topic/room/{code}/sync",
+        json.dumps(
+            {
+                "action": "VIDEO_SELECTED",
+                "type": "VIDEO_SELECTED",
+                "roomCode": code,
+                "video": broadcast_video,
+                "provider": "public_library",
+                "fileId": None,
+                "currentTime": 0.0,
+                "playing": False,
+                "playbackRate": 1.0,
+                "syncSeq": vid_change_seq,
+                "controllerUsername": user["username"],
+                "serverTimestamp": int(time.time() * 1000),
+            }
+        ),
+    )
+    return serialized_room
+
+
+@app.post("/api/rooms/{code}/public-library-video")
+async def select_room_public_library_video(
+    code: str,
+    req: RoomSelectPublicLibraryVideoRequest,
+    user: dict = Depends(get_current_user),
+):
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+    await require_room_controller_async(code, user)
+    return await _activate_room_public_library_video(code, req.itemId, user, mongo_db)
+
+
 @app.post("/api/rooms/{code}/change-video/{video_id}")
 async def change_room_video(code: str, video_id: str, user: dict = Depends(get_current_user)):
     mongo_db = get_mongo_database()
@@ -4014,6 +4154,9 @@ async def change_room_video(code: str, video_id: str, user: dict = Depends(get_c
 
     vdoc = await VideoRepository(mongo_db).get_by_id_or_legacy(video_id)
     if not vdoc:
+        pub_doc = await PublicDriveItemRepository(mongo_db).get_by_id(video_id)
+        if pub_doc:
+            return await _activate_room_public_library_video(code, video_id, user, mongo_db)
         raise HTTPException(status_code=404, detail="Video not found")
     accessible_rooms = await _get_accessible_room_codes_for_user(mongo_db, user)
     if not VideoRepository.can_user_access_video(
@@ -4103,7 +4246,7 @@ async def update_room_password(
     req: Optional[JoinRoomRequest] = Body(default=None),
     user: dict = Depends(get_current_user),
 ):
-    await require_room_creator_async(code, user)
+    await require_room_admin_async(code, user)
     mongo_db = get_mongo_database()
     if mongo_db is None:
         raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
@@ -4124,12 +4267,17 @@ async def update_room_password(
     )
     if not updated_room:
         raise HTTPException(status_code=404, detail="Room not found")
-    return await serialize_room_async(updated_room, mongo_db)
+    return await serialize_room_async(
+        updated_room,
+        mongo_db,
+        viewer_username=user["username"],
+        viewer_user_id=user["mongoId"],
+    )
 
 
 @app.delete("/api/rooms/{code}/password")
 async def remove_room_password(code: str, user: dict = Depends(get_current_user)):
-    await require_room_creator_async(code, user)
+    await require_room_admin_async(code, user)
     mongo_db = get_mongo_database()
     if mongo_db is None:
         raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
@@ -4141,7 +4289,175 @@ async def remove_room_password(code: str, user: dict = Depends(get_current_user)
     )
     if not updated_room:
         raise HTTPException(status_code=404, detail="Room not found")
-    return await serialize_room_async(updated_room, mongo_db)
+    return await serialize_room_async(
+        updated_room,
+        mongo_db,
+        viewer_username=user["username"],
+        viewer_user_id=user["mongoId"],
+    )
+
+
+async def _apply_room_settings_update(
+    code: str,
+    req: RoomSettingsUpdateRequest,
+    user: dict,
+) -> dict:
+    await require_room_admin_async(code, user)
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    try:
+        updated_room = await RoomRepository(mongo_db).update_room_settings(
+            code,
+            name=req.name,
+            chat_locked=req.chatLocked,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not updated_room:
+        raise HTTPException(status_code=404, detail="Room not found")
+
+    await PermissionAuditRepository(mongo_db).record_event(
+        event_type="ROOM_SETTINGS_UPDATED",
+        actor_username=user["username"],
+        actor_user_id=user["mongoId"],
+        room_code=updated_room["code"],
+        permission_level="ROOM_ADMIN",
+        summary=f"{user['username']} updated settings for room {updated_room['code']}.",
+    )
+    serialized = await serialize_room_async(
+        updated_room,
+        mongo_db,
+        include_playback_state=True,
+        viewer_username=user["username"],
+        viewer_user_id=user["mongoId"],
+    )
+    await _broadcast_room_state(
+        updated_room,
+        mongo_db,
+        event_type="ROOM_SETTINGS_UPDATED",
+        actor_username=user["username"],
+        message=f"Room settings updated by {user['username']}.",
+        extra={
+            "name": updated_room.get("name"),
+            "chatLocked": bool(updated_room.get("chatLocked", False)),
+        },
+    )
+    return serialized
+
+
+@app.patch("/api/rooms/{code}")
+@app.put("/api/rooms/{code}/settings")
+async def update_room_settings(
+    code: str,
+    req: RoomSettingsUpdateRequest,
+    user: dict = Depends(get_current_user),
+):
+    return await _apply_room_settings_update(code, req, user)
+
+
+@app.get("/api/rooms/{code}/permission-history")
+async def get_room_permission_history(code: str, user: dict = Depends(get_current_user)):
+    room_doc = await require_room_admin_async(code, user)
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+    events = await PermissionAuditRepository(mongo_db).list_recent(room_code=room_doc["code"])
+    return {"events": events}
+
+
+@app.delete("/api/rooms/{code}/chat/{message_id}")
+async def delete_room_chat_message(
+    code: str,
+    message_id: str,
+    user: dict = Depends(get_current_user),
+):
+    room_doc = await require_room_admin_async(code, user)
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB chat database is unavailable")
+
+    deleted = await ChatMessageRepository(mongo_db).delete_room_message(
+        room_code=room_doc["code"],
+        message_id=message_id,
+    )
+    if deleted is None:
+        raise HTTPException(status_code=404, detail="Chat message not found in this room")
+
+    await PermissionAuditRepository(mongo_db).record_event(
+        event_type="ROOM_CHAT_MODERATED",
+        actor_username=user["username"],
+        actor_user_id=user["mongoId"],
+        target_username=deleted.get("sender"),
+        room_code=room_doc["code"],
+        permission_level="ROOM_ADMIN",
+        summary=f"{user['username']} removed a chat message in room {room_doc['code']}.",
+    )
+    payload = {
+        "id": str(deleted["_id"]),
+        "type": "CHAT_MESSAGE_DELETED",
+        "messageId": str(deleted["_id"]),
+        "roomCode": room_doc["code"],
+        "deletedBy": user["username"],
+    }
+    await room_manager.broadcast(f"/topic/room/{room_doc['code']}/chat", json.dumps(payload))
+    return {"deleted": True, "messageId": str(deleted["_id"])}
+
+
+@app.post("/api/rooms/{code}/members/{target_username}/chat-moderation")
+async def moderate_room_member_chat(
+    code: str,
+    target_username: str,
+    req: RoomChatModerationRequest,
+    user: dict = Depends(get_current_user),
+):
+    room_doc = await require_room_admin_async(code, user)
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    clean_target = target_username.strip()
+    creator_username = (room_doc.get("creator") or {}).get("username") or ""
+    if not clean_target or clean_target == creator_username or clean_target == user["username"]:
+        raise HTTPException(status_code=400, detail="Cannot mute the room owner or yourself.")
+
+    membership_repo = RoomMembershipRepository(mongo_db)
+    target_mem = await membership_repo.get_membership(room_code=room_doc["code"], username=clean_target)
+    if not target_mem or not bool(target_mem.get("active", True)):
+        raise HTTPException(status_code=404, detail="User is not an active member of this room.")
+    if resolve_effective_room_role(target_mem) == ROOM_ROLE_ADMIN and req.muted:
+        raise HTTPException(status_code=400, detail="Revoke Room Admin before muting this participant.")
+
+    updated = await membership_repo.set_chat_muted(
+        room_code=room_doc["code"],
+        target_username=clean_target,
+        muted=req.muted,
+        moderated_by=user["username"],
+    )
+    action_label = "muted" if req.muted else "unmuted"
+    await PermissionAuditRepository(mongo_db).record_event(
+        event_type="ROOM_CHAT_MODERATED",
+        actor_username=user["username"],
+        actor_user_id=user["mongoId"],
+        target_username=clean_target,
+        room_code=room_doc["code"],
+        permission_level="ROOM_ADMIN",
+        summary=f"{user['username']} {action_label} {clean_target} in room {room_doc['code']} chat.",
+    )
+    snapshot = await _broadcast_room_state(
+        room_doc,
+        mongo_db,
+        event_type="ROOM_CHAT_MODERATED",
+        actor_username=user["username"],
+        target_username=clean_target,
+        message=f"{clean_target} was {action_label} in chat by {user['username']}.",
+    )
+    return {
+        "member": RoomMembershipRepository.serialize_membership(updated),
+        "members": snapshot["members"],
+        "message": f"{clean_target} was {action_label} in chat.",
+    }
 
 
 @app.get("/api/rooms/{code}/chat-history")
@@ -5109,7 +5425,7 @@ def parse_drive_folder_id(url_or_id: str) -> str:
 
 
 @app.post("/api/drive/folder")
-async def load_drive_folder(req: DriveFolder, request: Request, user: dict = Depends(require_admin)):
+async def load_drive_folder(req: DriveFolder, request: Request, user: dict = Depends(get_current_user)):
     """Load video files from a Google Drive folder OR a single Drive video URL via official Drive API v3."""
     mongo_db = get_mongo_database()
     if mongo_db is None:
@@ -5492,7 +5808,7 @@ async def stream_drive_video(file_id: str, request: Request, user: dict = Depend
 # ─────────────────────────────────────────────────────────────────────────────
 
 @app.get("/api/drive/cache")
-async def list_cached_files(user: dict = Depends(require_admin)):
+async def list_cached_files(user: dict = Depends(get_current_user)):
     """List all cached Drive files and their download status."""
     result = []
     for fid, info in drive_cache_db.items():
@@ -5570,7 +5886,7 @@ async def get_cache_status(file_id: str, user: dict = Depends(get_current_user))
 
 
 @app.delete("/api/drive/cache/{file_id}")
-async def evict_cache(file_id: str, user: dict = Depends(require_admin)):
+async def evict_cache(file_id: str, user: dict = Depends(get_current_user)):
     """Remove a cached Drive file from disk and the in-memory registry."""
     info = drive_cache_db.pop(file_id, None)
     path = _cache_path(file_id)
@@ -6040,6 +6356,31 @@ async def websocket_endpoint(websocket: WebSocket):
                             )
                             await websocket.send_text(err_frame)
                             continue
+                        is_chat_admin = RoomRepository.is_creator(room_doc, conn.user_id)
+                        membership_repo = RoomMembershipRepository(mongo_db)
+                        if not is_chat_admin:
+                            is_chat_admin = await membership_repo.is_room_admin(
+                                room_code=room_code, username=conn.username
+                            )
+                        if not is_chat_admin:
+                            if bool(room_doc.get("chatLocked", False)):
+                                await websocket.send_text(
+                                    make_stomp_frame(
+                                        "ERROR",
+                                        {"message": "Chat is currently locked by a Room Admin."},
+                                    )
+                                )
+                                continue
+                            if await membership_repo.is_chat_muted(
+                                room_code=room_code, username=conn.username
+                            ):
+                                await websocket.send_text(
+                                    make_stomp_frame(
+                                        "ERROR",
+                                        {"message": "You are muted in this room's chat."},
+                                    )
+                                )
+                                continue
                         try:
                             msg_data = json.loads(body)
                         except Exception:
@@ -6236,7 +6577,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         if not has_control:
                             err_frame = make_stomp_frame(
                                 "ERROR",
-                                {"message": "Only the room owner or a member with Full Access can control playback."},
+                                {"message": "Only a Room Admin can control room playback."},
                             )
                             await websocket.send_text(err_frame)
                             continue
@@ -6383,7 +6724,17 @@ async def websocket_endpoint(websocket: WebSocket):
                         
                 elif action == "typing":
                     if conn.username:
-                        await room_manager.broadcast(f"/topic/room/{room_code}/typing/{conn.username}", body)
+                        mongo_db = get_mongo_database()
+                        allow_typing = True
+                        if mongo_db is not None and not RoomRepository.is_creator(room_doc, conn.user_id):
+                            m_repo = RoomMembershipRepository(mongo_db)
+                            if not await m_repo.is_room_admin(room_code=room_code, username=conn.username):
+                                if bool(room_doc.get("chatLocked", False)) or await m_repo.is_chat_muted(
+                                    room_code=room_code, username=conn.username
+                                ):
+                                    allow_typing = False
+                        if allow_typing:
+                            await room_manager.broadcast(f"/topic/room/{room_code}/typing/{conn.username}", body)
  
                 elif action == "viewer_ready":
                     # Viewer reports if they are ready (meaning local download & verification complete).
@@ -6480,7 +6831,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         if not can_manage_members:
                             err_frame = make_stomp_frame(
                                 "ERROR",
-                                {"message": "Only the room owner or an allowed Full Access member can remove participants."},
+                                {"message": "Only an authorized Room Admin can remove participants."},
                             )
                             await websocket.send_text(err_frame)
                             continue
@@ -6538,7 +6889,7 @@ app.include_router(
         get_current_user=get_current_user,
         verify_jwt_fn=verify_jwt,
         ensure_room_membership_fn=ensure_room_membership_async,
-        require_room_creator_fn=require_room_creator_async,
+        require_room_creator_fn=require_room_admin_async,
         get_active_members_fn=get_active_members_async,
         has_room_full_access_fn=has_room_full_access_async,
     )

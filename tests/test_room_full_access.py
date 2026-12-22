@@ -208,14 +208,18 @@ async def test_grant_and_revoke_room_full_access_lifecycle_and_isolation(full_ac
     assert m1_b is not None and m1_b["permissionLevel"] == PERMISSION_STANDARD
     assert m2_a is not None and m2_a["permissionLevel"] == PERMISSION_STANDARD
 
-    # viewer_a STILL cannot access app-wide Admin routes, end room, change password, or control Room 2
+    # viewer_a promoted to ROOM_ADMIN can manage settings/password in Room 1,
+    # STILL cannot access Movbee Team /api/admin/*, end room (creator-only), or control Room 2,
+    # while viewer_b (ROOM_VIEWER) is denied room admin operations.
     assert client.get("/api/admin/users", headers=h_a).status_code == 403
     assert client.delete(f"/api/rooms/{code1}", headers=h_a).status_code == 403
-    assert client.put(f"/api/rooms/{code1}/password", json={"password": "NewPass!9"}, headers=h_a).status_code == 403
+    assert client.put(f"/api/rooms/{code1}/password", json={"password": "NewPass!8"}, headers=h_b).status_code == 403
+    assert client.put(f"/api/rooms/{code1}/password", json={"password": "NewPass!9"}, headers=h_a).status_code == 200
     assert client.post(f"/api/rooms/{code2}/change-video/{video_id}", headers=h_a).status_code == 403
 
-    # viewer_a CAN change video in Room 1 AND room details reflect FULL_ACCESS
+    # viewer_a CAN change video in Room 1 AND room details reflect ROOM_ADMIN / FULL_ACCESS
     r1_a = client.get(f"/api/rooms/{code1}", headers=h_a).json()
+    assert r1_a["myRoomRole"] == "ROOM_ADMIN"
     assert r1_a["myRoomPermission"] == PERMISSION_FULL_ACCESS
     assert r1_a["canControlPlayback"] is True
     assert client.post(f"/api/rooms/{code1}/change-video/{video_id}", headers=h_a).status_code == 200
@@ -258,19 +262,21 @@ async def test_grant_and_revoke_room_full_access_lifecycle_and_isolation(full_ac
             err_or_sync = ws_b.receive_text()
         assert err_or_sync.startswith("ERROR")
 
-    # Revoke Full Access -> viewer_a immediately loses control in Room 1
+    # Revoke ROOM_ADMIN -> viewer_a immediately loses control in Room 1
     revoke_res = client.post(
         f"/api/rooms/{code1}/members/viewer_a/permissions",
         json={"permissionLevel": "STANDARD"},
         headers=h_admin,
     )
     assert revoke_res.status_code == 200
+    assert revoke_res.json()["member"]["roomRole"] == "ROOM_VIEWER"
     assert revoke_res.json()["member"]["permissionLevel"] == PERMISSION_STANDARD
     assert await main_mod.has_room_full_access_async(code1, "viewer_a") is False
     assert client.post(f"/api/rooms/{code1}/change-video/{video_id}", headers=h_a).status_code == 403
 
-    # Audit log contains grant & revoke events
-    events = client.get(f"/api/admin/permission-history?roomCode={code1}", headers=h_admin).json()["events"]
+    # Room-scoped audit log contains ROOM_ADMIN grant & revoke events (and Movbee Team API remains 403 for host)
+    assert client.get(f"/api/admin/permission-history?roomCode={code1}", headers=h_admin).status_code == 403
+    events = client.get(f"/api/rooms/{code1}/permission-history", headers=h_admin).json()["events"]
     event_types = [e["eventType"] for e in events]
-    assert "ROOM_FULL_ACCESS_GRANTED" in event_types
-    assert "ROOM_FULL_ACCESS_REVOKED" in event_types
+    assert "ROOM_ADMIN_GRANTED" in event_types
+    assert "ROOM_ADMIN_REVOKED" in event_types

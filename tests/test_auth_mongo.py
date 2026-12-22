@@ -314,7 +314,8 @@ def test_profile_redaction_and_legacy_id_compatibility(auth_env):
     room_payload = legacy_room.json()
     assert room_payload["creator"]["id"] == 77
     assert room_payload["creator"]["username"] == "legacy_host"
-    assert room_payload["creator"]["role"] == "ROLE_ADMIN"
+    assert room_payload["creator"]["role"] == "ROOM_ADMIN"
+    assert room_payload["myRoomRole"] == "ROOM_ADMIN"
     assert "passwordHash" not in json.dumps(room_payload)
 
     # Clear summary cache to simulate server restart and verify room creator still resolves cleanly
@@ -452,7 +453,8 @@ async def test_existing_admin_retains_role_and_room_ownership_with_cold_cache_hy
     room = create_res.json()
     assert ObjectId.is_valid(room["creator"]["id"])
     assert room["creator"]["username"] == "admin_one"
-    assert room["creator"]["role"] == "ROLE_ADMIN"
+    assert room["creator"]["role"] == "ROOM_ADMIN"
+    assert room["myRoomRole"] == "ROOM_ADMIN"
 
     # Global ROLE_ADMIN cannot delete or control a room created by a different host
     assert client.post(f"/api/rooms/join/{room['code']}", headers={"Authorization": f"Bearer {tok_two}"}).status_code == 200
@@ -469,71 +471,82 @@ async def test_login_role_selection_and_admin_api_enforcement(auth_env):
 
     _register_and_verify(client, "viewer_acct", "Viewer!Pass123", role="ROLE_ADMIN")
     await initialize_first_admin(mock_mongo_db, username="admin_acct", password="Admin!Pass123")
-
-    # 1. Valid Viewer login with Viewer option selected -> succeeds and returns DB role ROLE_USER
-    v_ok = client.post(
-        "/api/auth/login",
-        json={"username": "viewer_acct", "password": "Viewer!Pass123", "expectedRole": "ROLE_VIEWER"},
+    await UserRepository(mock_mongo_db).create_user(
+        username="legacy_non_team_admin",
+        password_hash=main_mod.hash_password("Legacy!Pass123"),
+        role="ROLE_ADMIN",
+        is_team_member=False,
+        active=True,
+        email_verified=True,
     )
-    assert v_ok.status_code == 200
-    assert v_ok.json()["role"] == "ROLE_USER"
-    v_token = v_ok.json()["token"]
 
-    # 2. Viewer attempting to log in by selecting Admin option -> rejected cleanly with 403
-    v_as_admin = client.post(
+    # 1. Standard user logs in as ROLE_USER with isTeamMember=False regardless of expectedRole/role fields
+    v_ok = client.post(
         "/api/auth/login",
         json={"username": "viewer_acct", "password": "Viewer!Pass123", "expectedRole": "ROLE_ADMIN"},
     )
-    assert v_as_admin.status_code == 403
+    assert v_ok.status_code == 200
+    assert v_ok.json()["role"] == "ROLE_USER"
+    assert v_ok.json()["isTeamMember"] is False
+    v_token = v_ok.json()["token"]
 
-    # 3. Tampering request body role=ROLE_ADMIN still never promotes Viewer
+    # 2. Tampering request body role=ROLE_ADMIN still never elevates user or grants team access
     v_tamper = client.post(
         "/api/auth/login",
         json={"username": "viewer_acct", "password": "Viewer!Pass123", "role": "ROLE_ADMIN"},
     )
     assert v_tamper.status_code == 200
     assert v_tamper.json()["role"] == "ROLE_USER"
+    assert v_tamper.json()["isTeamMember"] is False
 
-    # 4. Valid Admin login with Admin option selected -> succeeds with ROLE_ADMIN
+    # 3. Movbee Team account retains ROLE_ADMIN + isTeamMember=True
     a_ok = client.post(
         "/api/auth/login",
-        json={"username": "admin_acct", "password": "Admin!Pass123", "expectedRole": "ROLE_ADMIN"},
+        json={"username": "admin_acct", "password": "Admin!Pass123"},
     )
     assert a_ok.status_code == 200
     assert a_ok.json()["role"] == "ROLE_ADMIN"
+    assert a_ok.json()["isTeamMember"] is True
     a_token = a_ok.json()["token"]
 
-    # 5. Viewer attempting to call Admin-only APIs directly -> 403 Forbidden
-    v_headers = {"Authorization": f"Bearer {v_token}"}
-    assert client.get("/api/admin/status", headers=v_headers).status_code == 403
-    assert client.post(
-        "/api/videos/local-metadata",
-        json={"title": "Test", "fileName": "t.mp4", "size": 100, "duration": 10.0},
-        headers=v_headers,
-    ).status_code == 403
-    assert client.delete("/api/videos/999", headers=v_headers).status_code == 403
-    assert client.post(
-        "/api/drive/folder",
-        json={"folderUrl": "https://drive.google.com/drive/folders/abc123"},
-        headers=v_headers,
-    ).status_code == 403
-    assert client.delete("/api/drive/cache/nonexistent", headers=v_headers).status_code == 403
+    legacy_tok = client.post(
+        "/api/auth/login",
+        json={"username": "legacy_non_team_admin", "password": "Legacy!Pass123"},
+    ).json()["token"]
 
-    # 6. Admin accessing authorized Admin APIs -> permitted cleanly
+    # 4. Ordinary users get full access to standard media uploads, Drive import, and room creation
+    v_headers = {"Authorization": f"Bearer {v_token}"}
+    local_meta = client.post(
+        "/api/videos/local-metadata",
+        json={"title": "Standard User Clip", "fileName": "clip.mp4", "size": 1024, "duration": 12.0},
+        headers=v_headers,
+    )
+    assert local_meta.status_code == 200
+    assert local_meta.json()["title"] == "Standard User Clip"
+    own_vid_id = local_meta.json()["id"]
+
+    # 5. Ordinary users AND legacy non-team admins are blocked from Movbee Internal Team APIs (/api/admin/*)
+    for blocked_headers in (v_headers, {"Authorization": f"Bearer {legacy_tok}"}):
+        assert client.get("/api/admin/status", headers=blocked_headers).status_code == 403
+        assert client.get("/api/admin/users", headers=blocked_headers).status_code == 403
+        assert client.get("/api/admin/permission-history", headers=blocked_headers).status_code == 403
+
+    # Owner can delete their own video, non-owner non-team user cannot
+    assert client.delete(f"/api/videos/{own_vid_id}", headers={"Authorization": f"Bearer {legacy_tok}"}).status_code == 403
+    assert client.delete(f"/api/videos/{own_vid_id}", headers=v_headers).status_code == 200
+
+    # 6. Movbee Team accessing authorized /api/admin/* APIs -> permitted cleanly
     a_headers = {"Authorization": f"Bearer {a_token}"}
     admin_status = client.get("/api/admin/status", headers=a_headers)
     assert admin_status.status_code == 200
-    assert admin_status.json() == {"authorized": True, "username": "admin_acct", "role": "ROLE_ADMIN"}
+    assert admin_status.json() == {
+        "authorized": True,
+        "username": "admin_acct",
+        "role": "ROLE_ADMIN",
+        "isTeamMember": True,
+    }
 
-    local_meta = client.post(
-        "/api/videos/local-metadata",
-        json={"title": "Admin Clip", "fileName": "clip.mp4", "size": 1024, "duration": 12.0},
-        headers=a_headers,
-    )
-    assert local_meta.status_code == 200
-    assert local_meta.json()["title"] == "Admin Clip"
-
-    # 7. Unauthenticated direct access to Admin API -> 401
+    # 7. Unauthenticated direct access to Team API -> 401
     assert client.get("/api/admin/status").status_code == 401
 
 
@@ -547,23 +560,10 @@ async def test_email_registration_account_type_and_admin_approval_workflow(auth_
     )
     assert root_tok.status_code == 200
     assert root_tok.json()["role"] == "ROLE_ADMIN"
+    assert root_tok.json()["isTeamMember"] is True
     root_headers = {"Authorization": f"Bearer {root_tok.json()['token']}"}
 
-    # 1. Invalid accountType rejected with 400
-    bad_type = client.post(
-        "/api/auth/register",
-        json={
-            "fullName": "Bad Type User",
-            "username": "bad_type_user",
-            "email": "badtype@example.com",
-            "password": "Strong!Pass1",
-            "confirmPassword": "Strong!Pass1",
-            "accountType": "SUPERADMIN",
-        },
-    )
-    assert bad_type.status_code == 400
-
-    # 2. Direct Viewer registration with fullName + email OTP -> activates as ROLE_USER
+    # 1. Public registration ignores accountType and activates everyone with universal standard account
     v_reg = client.post(
         "/api/auth/register",
         json={
@@ -576,7 +576,7 @@ async def test_email_registration_account_type_and_admin_approval_workflow(auth_
         },
     )
     assert v_reg.status_code == 200
-    assert v_reg.json()["accountType"] == "VIEWER"
+    assert v_reg.json()["accountType"] == "STANDARD"
     assert v_reg.json()["fullName"] == "Regular Viewer"
     assert v_reg.json()["adminRequestStatus"] is None
     v_ver = client.post(
@@ -586,7 +586,7 @@ async def test_email_registration_account_type_and_admin_approval_workflow(auth_
     assert v_ver.status_code == 200
     assert v_ver.json()["verified"] is True
     assert v_ver.json()["role"] == "ROLE_USER"
-    assert v_ver.json()["message"] == "Your account has been created successfully."
+    assert v_ver.json()["isTeamMember"] is False
 
     v_login = client.post(
         "/api/auth/login",
@@ -596,16 +596,16 @@ async def test_email_registration_account_type_and_admin_approval_workflow(auth_
     assert v_login.json()["role"] == "ROLE_USER"
     viewer_headers = {"Authorization": f"Bearer {v_login.json()['token']}"}
 
-    # Viewer cannot access Admin APIs or promote themselves
+    # Standard user cannot access Team APIs
     assert client.get("/api/admin/users", headers=viewer_headers).status_code == 403
     assert client.get("/api/admin/status", headers=viewer_headers).status_code == 403
     assert client.get("/api/admin/permission-history", headers=viewer_headers).status_code == 403
 
-    # 3. Uninvited Admin registration -> activates ONLY as ROLE_USER with adminRequestStatus=PENDING until Admin approves
+    # 2. Attempting to register with accountType=ADMIN or SUPERADMIN still creates standard ROLE_USER account
     a_reg = client.post(
         "/api/auth/register",
         json={
-            "fullName": "Direct Admin",
+            "fullName": "Direct User",
             "username": "direct_admin_1",
             "email": "direct_admin@example.com",
             "password": "Strong!Pass2",
@@ -614,14 +614,10 @@ async def test_email_registration_account_type_and_admin_approval_workflow(auth_
         },
     )
     assert a_reg.status_code == 200
-    assert a_reg.json()["accountType"] == "ADMIN"
-    assert a_reg.json()["adminRequestStatus"] == "PENDING"
+    assert a_reg.json()["accountType"] == "STANDARD"
+    assert a_reg.json()["adminRequestStatus"] is None
 
     # Before OTP verification: inactive, unverified, cannot log in
-    stored_before = await UserRepository(mock_mongo_db).get_by_username("direct_admin_1")
-    assert stored_before is not None
-    assert stored_before["active"] is False
-    assert stored_before["emailVerified"] is False
     pre_otp_login = client.post(
         "/api/auth/login",
         json={"identifier": "direct_admin_1", "password": "Strong!Pass2"},
@@ -635,77 +631,20 @@ async def test_email_registration_account_type_and_admin_approval_workflow(auth_
     assert a_ver.status_code == 200
     assert a_ver.json()["verified"] is True
     assert a_ver.json()["role"] == "ROLE_USER"
-    assert a_ver.json()["accountType"] == "VIEWER"
-    assert a_ver.json()["adminRequestStatus"] == "PENDING"
+    assert a_ver.json()["isTeamMember"] is False
 
-    # Unapproved applicant CANNOT access Admin APIs
+    # Even if user creates a room (becomes ROOM_ADMIN), they NEVER become Movbee Team
     a_login = client.post(
         "/api/auth/login",
         json={"identifier": "direct_admin_1", "password": "Strong!Pass2"},
     )
-    assert a_login.status_code == 200
-    assert a_login.json()["role"] == "ROLE_USER"
-    assert a_login.json()["adminRequestStatus"] == "PENDING"
-    pending_headers = {"Authorization": f"Bearer {a_login.json()['token']}"}
-    assert client.get("/api/admin/status", headers=pending_headers).status_code == 403
+    std_headers = {"Authorization": f"Bearer {a_login.json()['token']}"}
+    room_created = client.post("/api/rooms", json={"name": "User Room"}, headers=std_headers)
+    assert room_created.status_code == 200
+    assert room_created.json()["myRoomRole"] == "ROOM_ADMIN"
+    assert client.get("/api/admin/status", headers=std_headers).status_code == 403
 
-    # Root Admin lists pending requests & approves applicant -> now ROLE_ADMIN
-    pending_list = client.get("/api/admin/requests?status=PENDING", headers=root_headers)
-    assert pending_list.status_code == 200
-    applicant_id = next(u["id"] for u in pending_list.json()["requests"] if u["username"] == "direct_admin_1")
-    assert client.post(f"/api/admin/requests/{applicant_id}/approve", headers=viewer_headers).status_code == 403
-    approved = client.post(f"/api/admin/requests/{applicant_id}/approve", headers=root_headers)
-    assert approved.status_code == 200
-    assert approved.json()["user"]["role"] == "ROLE_ADMIN"
-    assert approved.json()["user"]["adminRequestStatus"] == "APPROVED"
-
-    approved_login = client.post(
-        "/api/auth/login",
-        json={"identifier": "direct_admin_1", "password": "Strong!Pass2"},
-    )
-    assert approved_login.status_code == 200
-    assert approved_login.json()["role"] == "ROLE_ADMIN"
-    new_admin_headers = {"Authorization": f"Bearer {approved_login.json()['token']}"}
-    assert client.get("/api/admin/status", headers=new_admin_headers).status_code == 200
-
-    # 3b. Invited Admin email registration -> consumes single-use invite upon OTP verification -> ROLE_ADMIN
-    inv_res = client.post(
-        "/api/admin/authorizations",
-        json={"email": "invited_admin@example.com", "expiresInHours": 24},
-        headers=root_headers,
-    )
-    assert inv_res.status_code == 200
-    inv_reg = client.post(
-        "/api/auth/register",
-        json={
-            "fullName": "Invited Admin",
-            "username": "invited_admin_1",
-            "email": "invited_admin@example.com",
-            "password": "Strong!Pass3",
-            "confirmPassword": "Strong!Pass3",
-            "accountType": "ADMIN",
-        },
-    )
-    assert inv_reg.status_code == 200
-    assert inv_reg.json()["adminRequestStatus"] is None
-    inv_ver = client.post(
-        "/api/auth/verify-email",
-        json={"email": "invited_admin@example.com", "pin": client.sent_pins["invited_admin@example.com"]},
-    )
-    assert inv_ver.status_code == 200
-    assert inv_ver.json()["role"] == "ROLE_ADMIN"
-
-    # 4. Admin can search users & authorize an existing verified Viewer, while Viewer / self-promotion checks hold
+    # Movbee Team user can list users in Team Console API
     users_res = client.get("/api/admin/users?search=reg_viewer", headers=root_headers)
     assert users_res.status_code == 200
     assert [u["username"] for u in users_res.json()["users"]] == ["reg_viewer"]
-    viewer_id = users_res.json()["users"][0]["id"]
-
-    root_doc = await UserRepository(mock_mongo_db).get_by_username("root_approver")
-    assert root_doc is not None
-    assert client.post(f"/api/admin/users/{root_doc['_id']}/authorize-admin", headers=root_headers).status_code == 400
-    assert client.post(f"/api/admin/users/{viewer_id}/authorize-admin", headers=viewer_headers).status_code == 403
-
-    promoted = client.post(f"/api/admin/users/{viewer_id}/authorize-admin", headers=root_headers)
-    assert promoted.status_code == 200
-    assert promoted.json()["user"]["role"] == "ROLE_ADMIN"
