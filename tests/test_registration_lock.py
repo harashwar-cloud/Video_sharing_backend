@@ -17,7 +17,9 @@ from app.repositories import UserRepository  # noqa: E402
 from app.services import google_auth_service  # noqa: E402
 from app.services.otp import reset_otp_verify_limiters  # noqa: E402
 from app.services.registration_policy import (  # noqa: E402
+    EMAIL_REGISTRATION_DISABLED_DETAIL,
     REGISTRATION_DISABLED_DETAIL,
+    is_google_registration_enabled,
     is_registration_enabled,
 )
 from tests.test_repositories import make_mock_db  # noqa: E402
@@ -27,6 +29,7 @@ from tests.test_repositories import make_mock_db  # noqa: E402
 def lock_env(tmp_path, monkeypatch):
     db_file = tmp_path / "test_registration_lock.db"
     monkeypatch.delenv("REGISTRATION_ENABLED", raising=False)
+    monkeypatch.delenv("GOOGLE_REGISTRATION_ENABLED", raising=False)
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file}")
     monkeypatch.setenv("JWT_SECRET", "reg-lock-test-jwt-secret-key-at-least-32-bytes")
     monkeypatch.setenv("OTP_HASH_SECRET", "reg-lock-otp-hmac-secret-key-32-bytes-min")
@@ -88,26 +91,50 @@ def lock_env(tmp_path, monkeypatch):
         yield client, main_mod, mock_mongo_db, sent_emails
 
 
-def test_registration_defaults_to_disabled_and_exposes_non_secret_status(lock_env, monkeypatch):
+def test_registration_defaults_to_google_only_and_exposes_non_secret_status(lock_env, monkeypatch):
     client, _, _, _ = lock_env
 
-    # Default (unset) must keep registration safely disabled
+    # Default (unset): email signup disabled, Google signup enabled
     assert is_registration_enabled() is False
-    assert client.get("/health").json()["registrationEnabled"] is False
+    assert is_google_registration_enabled() is True
+    health = client.get("/health").json()
+    assert health["registrationEnabled"] is False
+    assert health["emailRegistrationEnabled"] is False
+    assert health["googleRegistrationEnabled"] is True
+
     st = client.get("/api/auth/registration-status")
     assert st.status_code == 200
-    assert st.json() == {"registrationEnabled": False, "message": REGISTRATION_DISABLED_DETAIL}
+    assert st.json() == {
+        "registrationEnabled": False,
+        "emailRegistrationEnabled": False,
+        "googleRegistrationEnabled": True,
+        "message": EMAIL_REGISTRATION_DISABLED_DETAIL,
+    }
 
     for non_true in ("", "false", "FALSE", "0", "1", "yes", "on", "no", "off"):
         monkeypatch.setenv("REGISTRATION_ENABLED", non_true)
         assert is_registration_enabled() is False
-        assert client.get("/api/auth/registration-status").json()["registrationEnabled"] is False
+        assert client.get("/api/auth/registration-status").json()["emailRegistrationEnabled"] is False
 
+    monkeypatch.setenv("GOOGLE_REGISTRATION_ENABLED", "false")
+    assert is_google_registration_enabled() is False
+    assert client.get("/health").json()["googleRegistrationEnabled"] is False
+    assert client.get("/api/auth/registration-status").json() == {
+        "registrationEnabled": False,
+        "emailRegistrationEnabled": False,
+        "googleRegistrationEnabled": False,
+        "message": REGISTRATION_DISABLED_DETAIL,
+    }
+
+    monkeypatch.setenv("GOOGLE_REGISTRATION_ENABLED", "true")
     monkeypatch.setenv("REGISTRATION_ENABLED", "true")
     assert is_registration_enabled() is True
+    assert is_google_registration_enabled() is True
     assert client.get("/health").json()["registrationEnabled"] is True
     assert client.get("/api/auth/registration-status").json() == {
         "registrationEnabled": True,
+        "emailRegistrationEnabled": True,
+        "googleRegistrationEnabled": True,
         "message": None,
     }
 
@@ -128,8 +155,9 @@ def test_new_email_and_otp_registration_routes_are_blocked_when_locked(lock_env)
         },
     )
     assert reg.status_code == 503
-    assert reg.json()["detail"] == REGISTRATION_DISABLED_DETAIL
+    assert reg.json()["detail"] == EMAIL_REGISTRATION_DISABLED_DETAIL
     assert reg.json()["code"] == "REGISTRATION_DISABLED"
+    assert reg.json()["googleRegistrationEnabled"] is True
 
     # 2a. /api/auth/otp/send with full registration payload is blocked with HTTP 503
     otp_full = client.post(
@@ -144,7 +172,7 @@ def test_new_email_and_otp_registration_routes_are_blocked_when_locked(lock_env)
         },
     )
     assert otp_full.status_code == 503
-    assert otp_full.json()["detail"] == REGISTRATION_DISABLED_DETAIL
+    assert otp_full.json()["detail"] == EMAIL_REGISTRATION_DISABLED_DETAIL
     assert otp_full.json()["code"] == "REGISTRATION_DISABLED"
 
     # 2b. /api/auth/otp/send with bare email payload (no pendingToken) is also blocked with HTTP 503
@@ -153,18 +181,16 @@ def test_new_email_and_otp_registration_routes_are_blocked_when_locked(lock_env)
         json={"email": "new.only@example.com"},
     )
     assert otp_email_only.status_code == 503
-    assert otp_email_only.json()["detail"] == REGISTRATION_DISABLED_DETAIL
+    assert otp_email_only.json()["detail"] == EMAIL_REGISTRATION_DISABLED_DETAIL
 
     assert len(mock_mongo_db["users"].docs) == 0
     assert len(mock_mongo_db["otp_records"].docs) == 0
     assert len(sent_emails) == 0
 
 
-def test_new_google_oauth_signup_blocked_while_existing_google_and_link_work(lock_env, monkeypatch):
+def test_google_only_signup_allowed_while_email_locked_and_can_be_disabled(lock_env, monkeypatch):
     client, main_mod, mock_mongo_db, _ = lock_env
 
-    # Seed existing verified Google user, existing Google Admin user, and existing unlinked password user
-    monkeypatch.setenv("REGISTRATION_ENABLED", "true")
     token_map = {
         "tok-existing-google-viewer": {
             "iss": "https://accounts.google.com",
@@ -190,13 +216,29 @@ def test_new_google_oauth_signup_blocked_while_existing_google_and_link_work(loc
             "email_verified": True,
             "name": "Local Existing",
         },
-        "tok-brand-new-google": {
+        "tok-new-google-viewer": {
             "iss": "https://accounts.google.com",
             "aud": "1234567890-testclient.apps.googleusercontent.com",
-            "sub": "sub-brand-new-999",
-            "email": "brand.new.user@gmail.com",
+            "sub": "sub-new-viewer-111",
+            "email": "new.google.viewer@gmail.com",
             "email_verified": True,
-            "name": "Brand New",
+            "name": "New Google Viewer",
+        },
+        "tok-new-google-admin": {
+            "iss": "https://accounts.google.com",
+            "aud": "1234567890-testclient.apps.googleusercontent.com",
+            "sub": "sub-new-admin-222",
+            "email": "new.google.admin@gmail.com",
+            "email_verified": True,
+            "name": "New Google Admin",
+        },
+        "tok-blocked-google": {
+            "iss": "https://accounts.google.com",
+            "aud": "1234567890-testclient.apps.googleusercontent.com",
+            "sub": "sub-blocked-999",
+            "email": "blocked.user@gmail.com",
+            "email_verified": True,
+            "name": "Blocked User",
         },
     }
 
@@ -206,16 +248,40 @@ def test_new_google_oauth_signup_blocked_while_existing_google_and_link_work(loc
         lambda cred, req, audience=None: token_map[cred],
     )
 
-    assert client.post("/api/auth/google", json={"credential": "tok-existing-google-viewer"}).status_code == 200
+    # With REGISTRATION_ENABLED=false (email locked) and default GOOGLE_REGISTRATION_ENABLED=true,
+    # brand-new Google Viewer & Admin request creation works cleanly!
+    created_viewer = client.post(
+        "/api/auth/google",
+        json={"credential": "tok-new-google-viewer", "accountType": "VIEWER"},
+    )
+    assert created_viewer.status_code == 200
+    assert created_viewer.json()["isNewUser"] is True
+    assert created_viewer.json()["role"] == "ROLE_USER"
 
-    # Lock registration again
-    monkeypatch.setenv("REGISTRATION_ENABLED", "false")
+    created_admin_req = client.post(
+        "/api/auth/google",
+        json={"credential": "tok-new-google-admin", "accountType": "ADMIN"},
+    )
+    assert created_admin_req.status_code == 200
+    assert created_admin_req.json()["isNewUser"] is True
+    assert created_admin_req.json()["requestedAccountType"] == "ADMIN"
 
-    # Seed existing Google Admin & existing local password account directly in DB
+    # Seed existing Google Viewer, existing Google Admin & unlinked local password user
     import asyncio
 
     async def seed():
         repo = UserRepository(mock_mongo_db)
+        await repo.create_user(
+            username="g_viewer_existing",
+            password_hash=None,
+            role="ROLE_USER",
+            active=True,
+            email="existing.viewer@gmail.com",
+            email_verified=True,
+            auth_provider="google",
+            google_sub="sub-existing-viewer",
+            requested_account_type="VIEWER",
+        )
         await repo.create_user(
             username="g_admin_existing",
             password_hash=None,
@@ -238,28 +304,27 @@ def test_new_google_oauth_signup_blocked_while_existing_google_and_link_work(loc
         )
 
     asyncio.run(seed())
+
+    # Locking GOOGLE_REGISTRATION_ENABLED=false blocks ONLY new Google signups while keeping existing logins/links intact
+    monkeypatch.setenv("GOOGLE_REGISTRATION_ENABLED", "false")
     initial_user_count = len(mock_mongo_db["users"].docs)
 
-    # 3. Brand-new Google users (Viewer or Admin request) are blocked cleanly with HTTP 503
-    new_viewer = client.post(
+    blocked_viewer = client.post(
         "/api/auth/google",
-        json={"credential": "tok-brand-new-google", "accountType": "VIEWER"},
+        json={"credential": "tok-blocked-google", "accountType": "VIEWER"},
     )
-    assert new_viewer.status_code == 503
-    assert new_viewer.json()["detail"] == REGISTRATION_DISABLED_DETAIL
+    assert blocked_viewer.status_code == 503
+    assert blocked_viewer.json()["detail"] == REGISTRATION_DISABLED_DETAIL
 
-    new_admin = client.post(
+    blocked_admin = client.post(
         "/api/auth/google",
-        json={"credential": "tok-brand-new-google", "accountType": "ADMIN"},
+        json={"credential": "tok-blocked-google", "accountType": "ADMIN"},
     )
-    assert new_admin.status_code == 503
-    assert new_admin.json()["detail"] == REGISTRATION_DISABLED_DETAIL
-
-    new_plain = client.post("/api/auth/google", json={"credential": "tok-brand-new-google"})
-    assert new_plain.status_code == 503
+    assert blocked_admin.status_code == 503
+    assert blocked_admin.json()["detail"] == REGISTRATION_DISABLED_DETAIL
     assert len(mock_mongo_db["users"].docs) == initial_user_count
 
-    # 5. Existing Google users (both Viewer & Admin) continue to authenticate cleanly
+    # Existing Google users (both Viewer & Admin) continue to authenticate cleanly
     v_login = client.post("/api/auth/google", json={"credential": "tok-existing-google-viewer"})
     assert v_login.status_code == 200
     assert v_login.json()["isNewUser"] is False

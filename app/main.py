@@ -103,8 +103,11 @@ from .services.google_auth_service import (
     verify_google_id_token,
 )
 from .services.registration_policy import (
+    EMAIL_REGISTRATION_DISABLED_DETAIL,
+    GOOGLE_REGISTRATION_DISABLED_DETAIL,
     REGISTRATION_DISABLED_DETAIL,
     build_registration_disabled_response,
+    is_google_registration_enabled,
     is_registration_enabled,
 )
 from .services.google_drive_service import (
@@ -229,8 +232,9 @@ async def lifespan(fastapi_app: FastAPI):
             email_cfg.code,
         )
     logger.info(
-        "New account registration gate: %s.",
-        "enabled" if is_registration_enabled() else "temporarily locked (REGISTRATION_ENABLED=false)",
+        "New account registration gates: email=%s, google=%s.",
+        "enabled" if is_registration_enabled() else "disabled (REGISTRATION_ENABLED=false)",
+        "enabled" if is_google_registration_enabled() else "disabled (GOOGLE_REGISTRATION_ENABLED=false)",
     )
     try:
         yield
@@ -1491,6 +1495,8 @@ async def health_check():
         "runtime": runtime,
         "ephemeralFilesystem": ephemeral_fs,
         "registrationEnabled": is_registration_enabled(),
+        "emailRegistrationEnabled": is_registration_enabled(),
+        "googleRegistrationEnabled": is_google_registration_enabled(),
         "bridge": browser_control_plane.get_bridge_health(),
         "storage": get_storage_health_summary(),
     }
@@ -1498,10 +1504,19 @@ async def health_check():
 
 @app.get("/api/auth/registration-status")
 async def get_registration_status():
-    enabled = is_registration_enabled()
+    email_enabled = is_registration_enabled()
+    google_enabled = is_google_registration_enabled()
+    if email_enabled:
+        message = None
+    elif google_enabled:
+        message = EMAIL_REGISTRATION_DISABLED_DETAIL
+    else:
+        message = REGISTRATION_DISABLED_DETAIL
     return {
-        "registrationEnabled": enabled,
-        "message": None if enabled else REGISTRATION_DISABLED_DETAIL,
+        "registrationEnabled": email_enabled,
+        "emailRegistrationEnabled": email_enabled,
+        "googleRegistrationEnabled": google_enabled,
+        "message": message,
     }
 
 
@@ -1996,8 +2011,12 @@ async def google_sign_in(req: GoogleAuthRequest):
             detail="No Admin account exists for this Google account.",
         )
 
-    if not is_registration_enabled():
-        return build_registration_disabled_response()
+    if not is_google_registration_enabled():
+        return build_registration_disabled_response(
+            GOOGLE_REGISTRATION_DISABLED_DETAIL
+            if is_registration_enabled()
+            else REGISTRATION_DISABLED_DETAIL
+        )
 
     effective_account_type = requested_type or "VIEWER"
 
