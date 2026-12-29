@@ -47,13 +47,19 @@ def test_desktop_redirect_and_netmirror_url_sanitizers():
         with pytest.raises(DesktopHandoffError):
             sanitize_desktop_redirect_path(bad)
 
+    assert validate_live_netmirror_sync_url("https://netmirror.show/movie/127997/?embed=1") == (
+        "https://netmirror.show/movie/127997/?embed=1"
+    )
     assert validate_live_netmirror_sync_url("https://netmirror.mov/movie/127997/?embed=1") == (
         "https://netmirror.mov/movie/127997/?embed=1"
     )
     assert validate_live_netmirror_sync_url("https://netmirror.fast/") == "https://netmirror.fast/"
+    assert validate_live_netmirror_sync_url("https://netmirror.watch/") == "https://netmirror.watch/"
     for bad_nm in (
+        "http://netmirror.show/",
         "http://netmirror.mov/",
         "https://netmirror.mov.evil.com/",
+        "https://evilnetmirror.show/",
         "https://user:pass@netmirror.mov/",
         "javascript:alert(1)",
     ):

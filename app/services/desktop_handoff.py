@@ -14,8 +14,18 @@ from ..repositories.base import utc_now
 
 DESKTOP_HANDOFF_TTL_SECONDS = 60
 ROOM_HANDOFF_GRANT_TTL_SECONDS = 120
-NETMIRROR_LIVE_ENTRY_URL = "https://netmirror.mov/"
-NETMIRROR_LIVE_ALLOWED_DOMAINS = ("netmirror.mov", "netmirror.fast")
+NETMIRROR_LIVE_ENTRY_URL = "https://netmirror.show/"
+NETMIRROR_LIVE_ALLOWED_DOMAINS = (
+    "netmirror.show",
+    "netmirror.mov",
+    "netmirror.fast",
+    "netmirror.film",
+    "netmirror.cc",
+    "netmirror.gg",
+    "netmirror.to",
+    "netmirror.live",
+)
+_NETMIRROR_ROTATED_HOST_RE = re.compile(r"^([a-z0-9-]+\.)*netmirror\.[a-z0-9-]{2,16}$")
 
 _ROOM_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{3,24}$")
 _MEDIA_ID_RE = re.compile(r"^(?:tt\d{5,12}|\d{1,12})$", re.IGNORECASE)
@@ -102,11 +112,13 @@ def is_allowed_live_netmirror_host(hostname: str) -> bool:
     host = hostname.strip(".").lower()
     if not host:
         return False
-    return any(host == d or host.endswith(f".{d}") for d in NETMIRROR_LIVE_ALLOWED_DOMAINS)
+    if any(host == d or host.endswith(f".{d}") for d in NETMIRROR_LIVE_ALLOWED_DOMAINS):
+        return True
+    return bool(_NETMIRROR_ROTATED_HOST_RE.fullmatch(host))
 
 
 def validate_live_netmirror_sync_url(raw_url: str | None) -> str:
-    """Validate live Desktop Server 2 (NetMirror) room sync URLs strictly to HTTPS netmirror.mov/fast."""
+    """Validate live Desktop Server 2 (NetMirror) room sync URLs strictly to HTTPS NetMirror hosts."""
     candidate = (raw_url or NETMIRROR_LIVE_ENTRY_URL).strip()
     if not candidate:
         return NETMIRROR_LIVE_ENTRY_URL
@@ -115,7 +127,7 @@ def validate_live_netmirror_sync_url(raw_url: str | None) -> str:
 
     parsed = urllib.parse.urlparse(candidate)
     if parsed.scheme.lower() != "https":
-        raise DesktopHandoffError("Only HTTPS URLs on netmirror.mov / netmirror.fast are permitted.")
+        raise DesktopHandoffError("Only HTTPS NetMirror URLs are permitted.")
     if parsed.username is not None or parsed.password is not None:
         raise DesktopHandoffError("NetMirror URLs must not contain embedded credentials.")
     try:
@@ -127,7 +139,7 @@ def validate_live_netmirror_sync_url(raw_url: str | None) -> str:
 
     host = (parsed.hostname or "").strip(".").lower()
     if not is_allowed_live_netmirror_host(host):
-        raise DesktopHandoffError("NetMirror room sync only accepts netmirror.mov or netmirror.fast URLs.")
+        raise DesktopHandoffError("NetMirror room sync only accepts HTTPS NetMirror URLs.")
 
     path = parsed.path or "/"
     return urllib.parse.urlunparse(("https", host, path, parsed.params, parsed.query, ""))

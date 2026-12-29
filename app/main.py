@@ -17,6 +17,7 @@ import anyio
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 import requests as http_requests
 from dotenv import load_dotenv
@@ -26,6 +27,9 @@ from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+_BACKEND_ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
+if _BACKEND_ENV_FILE.is_file():
+    load_dotenv(_BACKEND_ENV_FILE)
 load_dotenv()
 
 from types import SimpleNamespace
