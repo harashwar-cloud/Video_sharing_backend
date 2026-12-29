@@ -19,6 +19,8 @@ from .base import (
     utc_now,
 )
 from .videos import VideoRepository
+from app.services.youtube_sync_service import compute_live_youtube_snapshot
+import time as _time
 
 
 class RoomRepository:
@@ -69,6 +71,192 @@ class RoomRepository:
         }
 
     @classmethod
+    def serialize_external_website(cls, ext: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not isinstance(ext, dict) or not ext.get("url"):
+            return None
+        return {
+            "url": ext.get("url"),
+            "embedUrl": ext.get("embedUrl") or ext.get("url"),
+            "openExternallyUrl": ext.get("openExternallyUrl") or ext.get("url"),
+            "domain": ext.get("domain") or "",
+            "provider": ext.get("provider") or "custom",
+            "providerLabel": ext.get("providerLabel") or "External Website",
+            "title": ext.get("title") or ext.get("providerLabel") or ext.get("domain") or "Shared Website",
+            "syncMode": ext.get("syncMode") or "embed_only",
+            "supportsPlaybackSync": bool(ext.get("supportsPlaybackSync", False)),
+            "embedOrigin": ext.get("embedOrigin") or "",
+            "embeddableStatus": ext.get("embeddableStatus") or "unknown",
+            "blockReason": ext.get("blockReason"),
+            "updatedBy": ext.get("updatedBy"),
+            "updatedAt": format_iso_utc(ext.get("updatedAt")),
+            "revision": int(ext.get("revision") or 1),
+            "playing": bool(ext.get("playing", False)),
+            "currentTime": float(ext.get("currentTime") or 0.0),
+            "updatedAtMs": int(ext.get("updatedAtMs") or 0),
+        }
+
+    @classmethod
+    def serialize_netmirror(cls, nm: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not isinstance(nm, dict) or not nm.get("url"):
+            return None
+        return {
+            "url": nm.get("url"),
+            "domain": nm.get("domain") or "netmirror.gold",
+            "status": nm.get("status") or "unavailable",
+            "reachable": bool(nm.get("reachable", False)),
+            "embeddable": bool(nm.get("embeddable", False)),
+            "dnsResolved": bool(nm.get("dnsResolved", False)),
+            "httpsReachable": bool(nm.get("httpsReachable", False)),
+            "httpStatus": nm.get("httpStatus"),
+            "officialEmbeddingPermitted": bool(nm.get("officialEmbeddingPermitted", False)),
+            "reason": nm.get("reason") or "",
+            "blockReason": nm.get("blockReason"),
+            "updatedBy": nm.get("updatedBy"),
+            "updatedAt": format_iso_utc(nm.get("updatedAt")),
+            "checkedAtMs": int(nm.get("checkedAtMs") or 0),
+            "revision": int(nm.get("revision") or 1),
+        }
+
+    @classmethod
+    def serialize_youtube_sync(
+        cls,
+        yt: dict[str, Any] | None,
+        *,
+        now_ms: int | None = None,
+    ) -> dict[str, Any] | None:
+        live = compute_live_youtube_snapshot(yt, now_ms=now_ms)
+        if live is None:
+            return None
+        return {
+            "videoId": live.get("videoId"),
+            "playlistId": live.get("playlistId"),
+            "canonicalUrl": live.get("canonicalUrl") or "",
+            "embedUrl": live.get("embedUrl") or "",
+            "embedOrigin": live.get("embedOrigin") or "https://www.youtube-nocookie.com",
+            "title": live.get("title") or "YouTube Video",
+            "playing": bool(live.get("playing", False)),
+            "currentTime": float(live.get("currentTime") or 0.0),
+            "playbackRate": float(live.get("playbackRate") or 1.0),
+            "duration": float(live.get("duration") or 0.0),
+            "updatedBy": live.get("updatedBy"),
+            "updatedAt": format_iso_utc(live.get("updatedAt")),
+            "updatedAtMs": int(live.get("updatedAtMs") or 0),
+            "serverTimestamp": int(live.get("serverTimestamp") or 0),
+            "revision": int(live.get("revision") or 1),
+            "syncSeq": int(live.get("syncSeq") or 1),
+            "operationId": live.get("operationId"),
+            "scheduledStartAt": live.get("scheduledStartAt"),
+        }
+
+    @classmethod
+    def serialize_online_movie_sync(
+        cls,
+        ms: dict[str, Any] | None,
+        *,
+        now_ms: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Serialize room Online Movies selection & synchronized state with live timestamp projection."""
+        if not isinstance(ms, dict) or not ms.get("tmdbId"):
+            return None
+        ts_ms = int(_time.time() * 1000) if now_ms is None else int(now_ms)
+        base_time = max(0.0, float(ms.get("currentTime") or 0.0))
+        playing = bool(ms.get("playing", False))
+        sync_supported = bool(ms.get("syncSupported", False))
+        rate = float(ms.get("playbackRate") or 1.0)
+        if rate <= 0:
+            rate = 1.0
+        duration = max(0.0, float(ms.get("duration") or 0.0))
+        ref_ms = int(ms.get("updatedAtMs") or 0)
+
+        live_time = base_time
+        if playing and sync_supported and ref_ms > 0:
+            elapsed_s = max(0.0, min(43200.0, (ts_ms - ref_ms) / 1000.0))
+            live_time = base_time + (elapsed_s * rate)
+        if duration > 0.0:
+            live_time = min(duration, live_time)
+
+        return {
+            "tmdbId": int(ms["tmdbId"]),
+            "mediaType": ms.get("mediaType") or "movie",
+            "title": ms.get("title") or "Selected Title",
+            "posterPath": ms.get("posterPath"),
+            "backdropPath": ms.get("backdropPath"),
+            "seasonNumber": ms.get("seasonNumber"),
+            "episodeNumber": ms.get("episodeNumber"),
+            "episodeTitle": ms.get("episodeTitle"),
+            "providerId": ms.get("providerId") or "",
+            "providerLabel": ms.get("providerLabel") or "",
+            "sourceKind": ms.get("sourceKind") or "unavailable",
+            "playbackTransport": ms.get("playbackTransport") or "none",
+            "syncSupported": sync_supported,
+            "supportsControlSdk": bool(ms.get("supportsControlSdk", False)),
+            "fullTitlePlayback": bool(ms.get("fullTitlePlayback", False)),
+            "mediaUrl": ms.get("mediaUrl"),
+            "fallbackUrls": ms.get("fallbackUrls") or [],
+            "availableLanguages": ms.get("availableLanguages") or [],
+            "selectedLanguage": ms.get("selectedLanguage"),
+            "dubs": ms.get("dubs") or [],
+            "youtubeVideoId": ms.get("youtubeVideoId"),
+            "embedOrigin": ms.get("embedOrigin"),
+            "attribution": ms.get("attribution"),
+            "playing": playing,
+            "currentTime": round(max(0.0, live_time), 3),
+            "playbackRate": rate,
+            "duration": duration,
+            "updatedBy": ms.get("updatedBy"),
+            "updatedAt": format_iso_utc(ms.get("updatedAt")),
+            "updatedAtMs": ts_ms if (playing and sync_supported and ref_ms > 0) else ref_ms,
+            "serverTimestamp": ts_ms,
+            "revision": int(ms.get("revision") or 1),
+            "syncSeq": int(ms.get("syncSeq") or 1),
+            "operationId": ms.get("operationId"),
+        }
+
+    @classmethod
+    def serialize_netmirror_sync(
+        cls,
+        nm_sync: dict[str, Any] | None,
+        *,
+        now_ms: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Serialize Server 2 (NetMirror) live room URL & synchronized playback state."""
+        if not isinstance(nm_sync, dict) or not nm_sync.get("url"):
+            return None
+        ts_ms = int(_time.time() * 1000) if now_ms is None else int(now_ms)
+        base_time = max(0.0, float(nm_sync.get("currentTime") or 0.0))
+        playing = bool(nm_sync.get("playing", False))
+        has_video_control = bool(nm_sync.get("hasVideoControl", True))
+        rate = float(nm_sync.get("playbackRate") or 1.0)
+        if rate <= 0:
+            rate = 1.0
+        duration = max(0.0, float(nm_sync.get("duration") or 0.0))
+        ref_ms = int(nm_sync.get("updatedAtMs") or 0)
+
+        live_time = base_time
+        if playing and has_video_control and ref_ms > 0:
+            elapsed_s = max(0.0, min(43200.0, (ts_ms - ref_ms) / 1000.0))
+            live_time = base_time + (elapsed_s * rate)
+        if duration > 0.0:
+            live_time = min(duration, live_time)
+
+        return {
+            "url": str(nm_sync["url"]),
+            "title": str(nm_sync.get("title") or "NetMirror"),
+            "playing": playing,
+            "currentTime": round(max(0.0, live_time), 3),
+            "playbackRate": rate,
+            "duration": duration,
+            "hasVideoControl": has_video_control,
+            "updatedBy": nm_sync.get("updatedBy"),
+            "updatedAt": format_iso_utc(nm_sync.get("updatedAt")),
+            "updatedAtMs": ts_ms if (playing and has_video_control and ref_ms > 0) else ref_ms,
+            "serverTimestamp": ts_ms,
+            "revision": int(nm_sync.get("revision") or 1),
+            "syncSeq": int(nm_sync.get("syncSeq") or 1),
+            "operationId": nm_sync.get("operationId"),
+        }
+
+    @classmethod
     def serialize_room(
         cls,
         doc: dict[str, Any] | None,
@@ -99,6 +287,11 @@ class RoomRepository:
             "name": doc["name"],
             "code": doc["code"],
             "currentVideo": resolved_video,
+            "externalWebsite": cls.serialize_external_website(doc.get("externalWebsite")),
+            "netmirror": cls.serialize_netmirror(doc.get("netmirror")),
+            "netmirrorSync": cls.serialize_netmirror_sync(doc.get("netmirrorSync")),
+            "youtubeSync": cls.serialize_youtube_sync(doc.get("youtubeSync")),
+            "onlineMovieSync": cls.serialize_online_movie_sync(doc.get("onlineMovieSync")),
             "creator": {
                 "id": serialize_id(doc.get("creatorId")),
                 "username": creator_username,
@@ -269,6 +462,330 @@ class RoomRepository:
         return await self.collection.find_one_and_update(
             {"code": code},
             {"$set": updates},
+            return_document=ReturnDocument.AFTER,
+        )
+
+    async def set_external_website(
+        self,
+        code: str,
+        state: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """Persist or clear the room's shared external website URL and metadata."""
+        now = utc_now()
+        if state is None:
+            return await self.collection.find_one_and_update(
+                {"code": code},
+                {"$set": {"externalWebsite": None, "updatedAt": now}},
+                return_document=ReturnDocument.AFTER,
+            )
+
+        existing = await self.get_by_code(code)
+        if existing is None:
+            return None
+        prev_ext = existing.get("externalWebsite") or {}
+        next_revision = max(1, int(prev_ext.get("revision") or 0) + 1)
+        stored_state = {
+            **state,
+            "updatedAt": now,
+            "revision": next_revision,
+        }
+        return await self.collection.find_one_and_update(
+            {"code": code},
+            {"$set": {"externalWebsite": stored_state, "updatedAt": now}},
+            return_document=ReturnDocument.AFTER,
+        )
+
+    async def update_external_website_playback(
+        self,
+        code: str,
+        *,
+        playing: bool,
+        current_time: float,
+        updated_by: str,
+        updated_at_ms: int,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Update playback state for an official external SDK provider without disturbing room video state."""
+        query: dict[str, Any] = {
+            "code": code,
+            "externalWebsite.url": {"$type": "string"},
+        }
+        if expected_revision is not None:
+            query["externalWebsite.revision"] = int(expected_revision)
+        return await self.collection.find_one_and_update(
+            query,
+            {
+                "$set": {
+                    "externalWebsite.playing": bool(playing),
+                    "externalWebsite.currentTime": max(0.0, float(current_time)),
+                    "externalWebsite.updatedBy": updated_by,
+                    "externalWebsite.updatedAtMs": int(updated_at_ms),
+                    "updatedAt": utc_now(),
+                }
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+
+    async def set_netmirror(
+        self,
+        code: str,
+        state: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """Persist or clear the room's synchronized NetMirror availability and URL state."""
+        now = utc_now()
+        if state is None:
+            return await self.collection.find_one_and_update(
+                {"code": code},
+                {"$set": {"netmirror": None, "updatedAt": now}},
+                return_document=ReturnDocument.AFTER,
+            )
+
+        existing = await self.get_by_code(code)
+        if existing is None:
+            return None
+        prev_nm = existing.get("netmirror") or {}
+        next_revision = max(1, int(prev_nm.get("revision") or 0) + 1)
+        stored_state = {
+            **state,
+            "updatedAt": now,
+            "revision": next_revision,
+        }
+        return await self.collection.find_one_and_update(
+            {"code": code},
+            {"$set": {"netmirror": stored_state, "updatedAt": now}},
+            return_document=ReturnDocument.AFTER,
+        )
+
+    async def set_youtube_sync(
+        self,
+        code: str,
+        state: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """Persist or clear the room's synchronized official YouTube IFrame state."""
+        now = utc_now()
+        if state is None:
+            return await self.collection.find_one_and_update(
+                {"code": code},
+                {"$set": {"youtubeSync": None, "updatedAt": now}},
+                return_document=ReturnDocument.AFTER,
+            )
+
+        existing = await self.get_by_code(code)
+        if existing is None:
+            return None
+        prev_yt = existing.get("youtubeSync") or {}
+        next_revision = max(1, int(prev_yt.get("revision") or 0) + 1)
+        next_seq = max(1, int(prev_yt.get("syncSeq") or 0) + 1)
+        stored_state = {
+            **state,
+            "updatedAt": now,
+            "revision": next_revision,
+            "syncSeq": next_seq,
+        }
+        return await self.collection.find_one_and_update(
+            {"code": code},
+            {"$set": {"youtubeSync": stored_state, "updatedAt": now}},
+            return_document=ReturnDocument.AFTER,
+        )
+
+    async def update_youtube_playback(
+        self,
+        code: str,
+        *,
+        playing: bool,
+        current_time: float,
+        playback_rate: float = 1.0,
+        duration: float | None = None,
+        updated_by: str,
+        updated_at_ms: int,
+        operation_id: str | None = None,
+        scheduled_start_at: int | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically update official YouTube IFrame playback state with monotonic syncSeq."""
+        now = utc_now()
+        query: dict[str, Any] = {
+            "code": code,
+            "youtubeSync.canonicalUrl": {"$type": "string"},
+        }
+        if expected_revision is not None:
+            query["youtubeSync.revision"] = int(expected_revision)
+
+        set_fields: dict[str, Any] = {
+            "youtubeSync.playing": bool(playing),
+            "youtubeSync.currentTime": max(0.0, float(current_time)),
+            "youtubeSync.playbackRate": max(0.25, min(2.0, float(playback_rate or 1.0))),
+            "youtubeSync.updatedBy": updated_by,
+            "youtubeSync.updatedAt": now,
+            "youtubeSync.updatedAtMs": int(updated_at_ms),
+            "youtubeSync.operationId": operation_id,
+            "youtubeSync.scheduledStartAt": scheduled_start_at,
+            "updatedAt": now,
+        }
+        if duration is not None and duration > 0:
+            set_fields["youtubeSync.duration"] = float(duration)
+
+        return await self.collection.find_one_and_update(
+            query,
+            {
+                "$set": set_fields,
+                "$inc": {"youtubeSync.syncSeq": 1},
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+
+    async def set_online_movie_sync(
+        self,
+        code: str,
+        state: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """Persist or clear the room's selected Online Movie/Episode and sync state."""
+        now = utc_now()
+        if state is None:
+            return await self.collection.find_one_and_update(
+                {"code": code},
+                {"$set": {"onlineMovieSync": None, "updatedAt": now}},
+                return_document=ReturnDocument.AFTER,
+            )
+
+        existing = await self.get_by_code(code)
+        if existing is None:
+            return None
+        prev_ms = existing.get("onlineMovieSync") or {}
+        next_revision = max(1, int(prev_ms.get("revision") or 0) + 1)
+        next_seq = max(1, int(prev_ms.get("syncSeq") or 0) + 1)
+        stored_state = {
+            **state,
+            "updatedAt": now,
+            "revision": next_revision,
+            "syncSeq": next_seq,
+        }
+        return await self.collection.find_one_and_update(
+            {"code": code},
+            {"$set": {"onlineMovieSync": stored_state, "updatedAt": now}},
+            return_document=ReturnDocument.AFTER,
+        )
+
+    async def update_online_movie_playback(
+        self,
+        code: str,
+        *,
+        playing: bool,
+        current_time: float,
+        playback_rate: float = 1.0,
+        duration: float | None = None,
+        updated_by: str,
+        updated_at_ms: int,
+        operation_id: str | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically update Online Movies playback state with monotonic syncSeq."""
+        now = utc_now()
+        query: dict[str, Any] = {
+            "code": code,
+            "onlineMovieSync.tmdbId": {"$type": "number"},
+        }
+        if expected_revision is not None:
+            query["onlineMovieSync.revision"] = int(expected_revision)
+
+        set_fields: dict[str, Any] = {
+            "onlineMovieSync.playing": bool(playing),
+            "onlineMovieSync.currentTime": max(0.0, float(current_time)),
+            "onlineMovieSync.playbackRate": max(0.25, min(2.0, float(playback_rate or 1.0))),
+            "onlineMovieSync.updatedBy": updated_by,
+            "onlineMovieSync.updatedAt": now,
+            "onlineMovieSync.updatedAtMs": int(updated_at_ms),
+            "onlineMovieSync.operationId": operation_id,
+            "updatedAt": now,
+        }
+        if duration is not None and duration > 0:
+            set_fields["onlineMovieSync.duration"] = float(duration)
+
+        return await self.collection.find_one_and_update(
+            query,
+            {
+                "$set": set_fields,
+                "$inc": {"onlineMovieSync.syncSeq": 1},
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+
+    async def set_netmirror_sync(
+        self,
+        code: str,
+        state: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """Persist or clear the room's Server 2 (NetMirror) live URL & playback sync state."""
+        now = utc_now()
+        if state is None:
+            return await self.collection.find_one_and_update(
+                {"code": code},
+                {"$set": {"netmirrorSync": None, "updatedAt": now}},
+                return_document=ReturnDocument.AFTER,
+            )
+
+        existing = await self.get_by_code(code)
+        if existing is None:
+            return None
+        prev_nm = existing.get("netmirrorSync") or {}
+        next_revision = max(1, int(prev_nm.get("revision") or 0) + 1)
+        next_seq = max(1, int(prev_nm.get("syncSeq") or 0) + 1)
+        stored_state = {
+            **state,
+            "updatedAt": now,
+            "revision": next_revision,
+            "syncSeq": next_seq,
+        }
+        return await self.collection.find_one_and_update(
+            {"code": code},
+            {"$set": {"netmirrorSync": stored_state, "updatedAt": now}},
+            return_document=ReturnDocument.AFTER,
+        )
+
+    async def update_netmirror_playback(
+        self,
+        code: str,
+        *,
+        playing: bool,
+        current_time: float,
+        playback_rate: float = 1.0,
+        duration: float | None = None,
+        has_video_control: bool | None = None,
+        updated_by: str,
+        updated_at_ms: int,
+        operation_id: str | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically update Server 2 (NetMirror) playback timestamp/state with monotonic syncSeq."""
+        now = utc_now()
+        query: dict[str, Any] = {
+            "code": code,
+            "netmirrorSync.url": {"$type": "string"},
+        }
+        if expected_revision is not None:
+            query["netmirrorSync.revision"] = int(expected_revision)
+
+        set_fields: dict[str, Any] = {
+            "netmirrorSync.playing": bool(playing),
+            "netmirrorSync.currentTime": max(0.0, float(current_time)),
+            "netmirrorSync.playbackRate": max(0.25, min(2.0, float(playback_rate or 1.0))),
+            "netmirrorSync.updatedBy": updated_by,
+            "netmirrorSync.updatedAt": now,
+            "netmirrorSync.updatedAtMs": int(updated_at_ms),
+            "netmirrorSync.operationId": operation_id,
+            "updatedAt": now,
+        }
+        if has_video_control is not None:
+            set_fields["netmirrorSync.hasVideoControl"] = bool(has_video_control)
+        if duration is not None and duration > 0:
+            set_fields["netmirrorSync.duration"] = float(duration)
+
+        return await self.collection.find_one_and_update(
+            query,
+            {
+                "$set": set_fields,
+                "$inc": {"netmirrorSync.syncSeq": 1},
+            },
             return_document=ReturnDocument.AFTER,
         )
 

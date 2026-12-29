@@ -75,3 +75,17 @@ services:
         value: "900"
       - key: DATABASE_URL
         sync: false
+      - key: TMDB_READ_ACCESS_TOKEN
+        sync: false
+      - key: TMDB_API_KEY
+        sync: false
+      - key: TMDB_LANGUAGE
+        value: en-US
+      - key: TMDB_REGION
+        value: US
+      - key: ONLINE_MOVIES_ALLOW_NETMIRROR_PROVIDER
+        value: "false"
+      - key: NEXSTREAM_ENABLED
+        value: "false"
+      - key: NEXSTREAM_SUPPORTS_CONTROL_SDK
+        value: "false"

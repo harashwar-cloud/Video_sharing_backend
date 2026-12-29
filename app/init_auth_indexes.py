@@ -236,6 +236,22 @@ async def ensure_auth_indexes(db: Any) -> dict[str, str]:
         keys=[("expiresAt", ASCENDING)],
         expire_after_seconds=0,
     )
+
+    if "desktop_handoffs" not in existing_collections:
+        await db.create_collection("desktop_handoffs")
+    handoff_col = db["desktop_handoffs"]
+    results["desktop_handoffs.ux_desktop_handoffs_codeHash"] = await ensure_index_safe(
+        handoff_col,
+        name="ux_desktop_handoffs_codeHash",
+        keys=[("codeHash", ASCENDING)],
+        unique=True,
+    )
+    results["desktop_handoffs.ttl_desktop_handoffs_expiresAt"] = await ensure_index_safe(
+        handoff_col,
+        name="ttl_desktop_handoffs_expiresAt",
+        keys=[("expiresAt", ASCENDING)],
+        expire_after_seconds=0,
+    )
     return results
 
 

@@ -88,12 +88,43 @@ from .routes.otp import (
     execute_otp_verify,
 )
 from .routes.public_library import build_public_library_router
+from .routes.netmirror import build_netmirror_router
+from .routes.online_movies import build_online_movies_router
 from .services.playback_metrics import playback_metrics
+from .services.tmdb_service import TmdbService
+from .services.movie_playback_providers import PlaybackProviderRegistry
+from .services.nexstream_provider import validate_nexstream_config_at_startup
 from .services.public_drive_service import sign_public_stream_grant
 from .services.email_service import (
     EmailConfigurationError,
     EmailDeliveryError,
     send_verification_pin_email,
+)
+from .services.external_website_service import (
+    ExternalWebsiteValidationError,
+    get_external_website_allowlist,
+    probe_external_website_embeddability,
+    validate_external_website_url,
+)
+from .services.netmirror_service import (
+    NETMIRROR_DEFAULT_URL,
+    NetMirrorValidationError,
+    probe_netmirror_availability,
+    validate_netmirror_url,
+)
+from .services.desktop_handoff import (
+    DESKTOP_HANDOFF_TTL_SECONDS,
+    ROOM_HANDOFF_GRANT_TTL_SECONDS,
+    DesktopHandoffError,
+    DesktopHandoffRepository,
+    build_wait_members_summary,
+    extract_room_code_from_redirect_path,
+    sanitize_desktop_redirect_path,
+    validate_live_netmirror_sync_url,
+)
+from .services.youtube_sync_service import (
+    YouTubeValidationError,
+    parse_youtube_target,
 )
 from .services.otp import (
     OTP_PURPOSE_EMAIL_VERIFICATION,
@@ -246,6 +277,7 @@ async def lifespan(fastapi_app: FastAPI):
         "enabled" if is_registration_enabled() else "disabled (REGISTRATION_ENABLED=false)",
         "enabled" if is_google_registration_enabled() else "disabled (GOOGLE_REGISTRATION_ENABLED=false)",
     )
+    validate_nexstream_config_at_startup()
     try:
         yield
     finally:
@@ -751,6 +783,8 @@ locations_db = room_locations_db  # Compatibility alias for existing test cleanu
 drive_cache_db: Dict[str, dict] = {}
 _cache_lock = threading.Lock()
 viewer_ready_db: Dict[str, Dict[str, float]] = {}
+_online_movie_ready_db: Dict[str, dict[str, Any]] = {}
+_netmirror_ready_db: Dict[str, dict[str, Any]] = {}
 room_playback_runtime: Dict[str, dict] = {}  # room_code -> {playbackRate, provider, fileId, sessionId, updatedAtMs, syncSeq, operationId, scheduledStartAt}
 _sync_seq_counters: Dict[str, int] = {}
 _room_seek_barriers: Dict[str, dict] = {}
@@ -761,6 +795,474 @@ _stream_drive_cred_cache: Dict[tuple[int, str], tuple[Optional[str], Optional[st
 
 COORDINATED_SEEK_BARRIER_MS = 1200
 COORDINATED_RESUME_LEAD_MS = 160
+
+
+def _reset_online_movie_wait_state(
+    room_code: str, online_movie_sync: Optional[dict[str, Any]]
+) -> None:
+    if (
+        not online_movie_sync
+        or not online_movie_sync.get("tmdbId")
+        or not bool(online_movie_sync.get("syncSupported", False))
+    ):
+        _online_movie_ready_db.pop(room_code, None)
+        return
+    rev = int(online_movie_sync.get("revision") or 1)
+    _online_movie_ready_db[room_code] = {
+        "revision": rev,
+        "wasPlayingBeforeWait": False,
+        "members": {},
+    }
+
+
+def _get_online_movie_wait_bucket(
+    room_code: str, ms_state: dict[str, Any]
+) -> dict[str, Any]:
+    rev = int(ms_state.get("revision") or 1)
+    bucket = _online_movie_ready_db.get(room_code)
+    if not bucket or int(bucket.get("revision") or 0) != rev:
+        bucket = {
+            "revision": rev,
+            "wasPlayingBeforeWait": False,
+            "members": {},
+        }
+        _online_movie_ready_db[room_code] = bucket
+    return bucket
+
+
+def _build_online_movie_wait_payload(
+    room_code: str, ms_state: Optional[dict[str, Any]]
+) -> dict[str, Any]:
+    if not ms_state or not ms_state.get("tmdbId"):
+        return {
+            "type": "MOVIE_WAIT_STATUS",
+            "roomCode": room_code,
+            "revision": 0,
+            "allReady": True,
+            "waitingUsers": [],
+            "wasPlayingBeforeWait": False,
+            "members": [],
+        }
+    bucket = _get_online_movie_wait_bucket(room_code, ms_state)
+    raw_members = bucket.get("members") or {}
+    connected = set(room_manager.get_members(room_code))
+    if connected:
+        active_names = [u for u in sorted(raw_members.keys()) if u in connected]
+    else:
+        active_names = sorted(raw_members.keys())
+
+    members_detail = []
+    waiting_users: list[str] = []
+    for u in active_names:
+        info = raw_members.get(u) or {}
+        is_ready = bool(info.get("ready", False))
+        state_val = str(info.get("state") or ("ready" if is_ready else "loading"))
+        if not is_ready:
+            waiting_users.append(u)
+        members_detail.append(
+            {
+                "username": u,
+                "ready": is_ready,
+                "state": state_val,
+                "currentTime": float(info.get("currentTime") or 0.0),
+            }
+        )
+    return {
+        "type": "MOVIE_WAIT_STATUS",
+        "roomCode": room_code,
+        "revision": int(ms_state.get("revision") or 1),
+        "allReady": len(waiting_users) == 0,
+        "waitingUsers": waiting_users,
+        "wasPlayingBeforeWait": bool(bucket.get("wasPlayingBeforeWait", False)),
+        "members": members_detail,
+    }
+
+
+def _live_online_movie_time(ms_state: dict[str, Any], now_ms: int) -> float:
+    serialized = RoomRepository.serialize_online_movie_sync(ms_state, now_ms=now_ms)
+    if serialized and isinstance(serialized.get("currentTime"), (int, float)):
+        return max(0.0, float(serialized["currentTime"]))
+    return max(0.0, float(ms_state.get("currentTime") or 0.0))
+
+
+def _make_movie_sync_broadcast_payload(
+    *,
+    action: str,
+    updated_ms: dict[str, Any],
+    playing: bool,
+    current_time: float,
+    playback_rate: float,
+    duration: float,
+    revision: int,
+    sync_seq: int,
+    operation_id: str,
+    actor_username: str,
+    room_code: str,
+    now_ms: int,
+    extra: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "action": action,
+        "tmdbId": updated_ms.get("tmdbId"),
+        "mediaType": updated_ms.get("mediaType"),
+        "title": updated_ms.get("title"),
+        "seasonNumber": updated_ms.get("seasonNumber"),
+        "episodeNumber": updated_ms.get("episodeNumber"),
+        "episodeTitle": updated_ms.get("episodeTitle"),
+        "providerId": updated_ms.get("providerId"),
+        "playbackTransport": updated_ms.get("playbackTransport"),
+        "syncSupported": bool(updated_ms.get("syncSupported", False)),
+        "playing": playing,
+        "currentTime": current_time,
+        "playbackRate": playback_rate,
+        "duration": duration,
+        "revision": revision,
+        "syncSeq": sync_seq,
+        "operationId": operation_id,
+        "updatedBy": actor_username,
+        "sender": actor_username,
+        "controllerUsername": actor_username,
+        "isController": True,
+        "roomCode": room_code,
+        "serverTimestamp": now_ms,
+        "updatedAtMs": now_ms,
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+async def _evaluate_online_movie_wait_barrier(
+    room_code: str,
+    room_doc: dict[str, Any],
+    mongo_db,
+    *,
+    actor_username: str,
+    now_ms: int,
+    preferred_time: Optional[float] = None,
+) -> None:
+    """Pause room playback while any participant is loading/buffering, or resume when everyone is ready."""
+    ms_state = room_doc.get("onlineMovieSync") or {}
+    if not ms_state.get("tmdbId") or not bool(ms_state.get("syncSupported", False)):
+        return
+    bucket = _get_online_movie_wait_bucket(room_code, ms_state)
+    wait_payload = _build_online_movie_wait_payload(room_code, ms_state)
+    rev = int(ms_state.get("revision") or 1)
+    rate = float(ms_state.get("playbackRate", 1.0) or 1.0)
+    dur = float(ms_state.get("duration", 0.0) or 0.0)
+
+    if not wait_payload["allReady"]:
+        if bool(ms_state.get("playing", False)):
+            bucket["wasPlayingBeforeWait"] = True
+            wait_payload["wasPlayingBeforeWait"] = True
+            paused_time = (
+                max(0.0, float(preferred_time))
+                if preferred_time is not None
+                else _live_online_movie_time(ms_state, now_ms)
+            )
+            op_id = f"mv_wait_{secrets.token_hex(6)}"
+            updated_doc = None
+            if mongo_db is not None:
+                updated_doc = await RoomRepository(mongo_db).update_online_movie_playback(
+                    room_code,
+                    playing=False,
+                    current_time=paused_time,
+                    playback_rate=rate,
+                    duration=dur,
+                    updated_by=actor_username,
+                    updated_at_ms=now_ms,
+                    operation_id=op_id,
+                    expected_revision=rev,
+                )
+            updated_ms = (updated_doc or {}).get("onlineMovieSync") or ms_state
+            seq = int(updated_ms.get("syncSeq") or (int(ms_state.get("syncSeq") or 1) + 1))
+            await room_manager.broadcast(
+                f"/topic/room/{room_code}/sync",
+                json.dumps(
+                    _make_movie_sync_broadcast_payload(
+                        action="MOVIE_PAUSE",
+                        updated_ms=updated_ms,
+                        playing=False,
+                        current_time=paused_time,
+                        playback_rate=rate,
+                        duration=dur,
+                        revision=rev,
+                        sync_seq=seq,
+                        operation_id=op_id,
+                        actor_username=actor_username,
+                        room_code=room_code,
+                        now_ms=now_ms,
+                        extra={
+                            "pausedForLoading": True,
+                            "waitingUsers": wait_payload["waitingUsers"],
+                        },
+                    )
+                ),
+            )
+        await room_manager.broadcast(f"/topic/room/{room_code}/sync", json.dumps(wait_payload))
+        return
+
+    await room_manager.broadcast(f"/topic/room/{room_code}/sync", json.dumps(wait_payload))
+    if bucket.get("wasPlayingBeforeWait"):
+        bucket["wasPlayingBeforeWait"] = False
+        resume_time = max(0.0, float(ms_state.get("currentTime") or 0.0))
+        op_id = f"mv_resume_{secrets.token_hex(6)}"
+        updated_doc = None
+        if mongo_db is not None:
+            updated_doc = await RoomRepository(mongo_db).update_online_movie_playback(
+                room_code,
+                playing=True,
+                current_time=resume_time,
+                playback_rate=rate,
+                duration=dur,
+                updated_by=actor_username,
+                updated_at_ms=now_ms,
+                operation_id=op_id,
+                expected_revision=rev,
+            )
+        if mongo_db is not None and updated_doc is None:
+            return
+        updated_ms = (updated_doc or {}).get("onlineMovieSync") or ms_state
+        seq = int(updated_ms.get("syncSeq") or (int(ms_state.get("syncSeq") or 1) + 1))
+        await room_manager.broadcast(
+            f"/topic/room/{room_code}/sync",
+            json.dumps(
+                _make_movie_sync_broadcast_payload(
+                    action="MOVIE_PLAY",
+                    updated_ms=updated_ms,
+                    playing=True,
+                    current_time=resume_time,
+                    playback_rate=rate,
+                    duration=dur,
+                    revision=rev,
+                    sync_seq=seq,
+                    operation_id=op_id,
+                    actor_username=actor_username,
+                    room_code=room_code,
+                    now_ms=now_ms,
+                    extra={"resumedFromWait": True},
+                )
+            ),
+        )
+
+
+def _reset_netmirror_wait_state(
+    room_code: str, nm_sync: Optional[dict[str, Any]]
+) -> None:
+    if not nm_sync or not nm_sync.get("url"):
+        _netmirror_ready_db.pop(room_code, None)
+        return
+    rev = int(nm_sync.get("revision") or 1)
+    _netmirror_ready_db[room_code] = {
+        "revision": rev,
+        "wasPlayingBeforeWait": False,
+        "members": {},
+    }
+
+
+def _get_netmirror_wait_bucket(
+    room_code: str, nm_sync: dict[str, Any]
+) -> dict[str, Any]:
+    rev = int(nm_sync.get("revision") or 1)
+    bucket = _netmirror_ready_db.get(room_code)
+    if not bucket or int(bucket.get("revision") or 0) != rev:
+        bucket = {
+            "revision": rev,
+            "wasPlayingBeforeWait": False,
+            "members": {},
+        }
+        _netmirror_ready_db[room_code] = bucket
+    return bucket
+
+
+def _build_netmirror_wait_payload(
+    room_code: str, nm_sync: Optional[dict[str, Any]]
+) -> dict[str, Any]:
+    if not nm_sync or not nm_sync.get("url"):
+        return {
+            "type": "NETMIRROR_WAIT_STATUS",
+            "roomCode": room_code,
+            "revision": 0,
+            "allReady": True,
+            "waitingUsers": [],
+            "wasPlayingBeforeWait": False,
+            "members": [],
+        }
+    bucket = _get_netmirror_wait_bucket(room_code, nm_sync)
+    raw_members = bucket.get("members") or {}
+    connected = set(room_manager.get_members(room_code))
+    waiting_users, members_detail = build_wait_members_summary(raw_members, connected)
+    return {
+        "type": "NETMIRROR_WAIT_STATUS",
+        "roomCode": room_code,
+        "revision": int(nm_sync.get("revision") or 1),
+        "allReady": len(waiting_users) == 0,
+        "waitingUsers": waiting_users,
+        "wasPlayingBeforeWait": bool(bucket.get("wasPlayingBeforeWait", False)),
+        "members": members_detail,
+    }
+
+
+def _live_netmirror_time(nm_sync: dict[str, Any], now_ms: int) -> float:
+    serialized = RoomRepository.serialize_netmirror_sync(nm_sync, now_ms=now_ms)
+    if serialized and isinstance(serialized.get("currentTime"), (int, float)):
+        return max(0.0, float(serialized["currentTime"]))
+    return max(0.0, float(nm_sync.get("currentTime") or 0.0))
+
+
+def _make_netmirror_sync_broadcast_payload(
+    *,
+    action: str,
+    updated_nm: dict[str, Any],
+    playing: bool,
+    current_time: float,
+    playback_rate: float,
+    duration: float,
+    revision: int,
+    sync_seq: int,
+    operation_id: str,
+    actor_username: str,
+    room_code: str,
+    now_ms: int,
+    extra: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "action": action,
+        "url": updated_nm.get("url"),
+        "title": updated_nm.get("title") or "NetMirror",
+        "hasVideoControl": bool(updated_nm.get("hasVideoControl", True)),
+        "playing": playing,
+        "currentTime": current_time,
+        "playbackRate": playback_rate,
+        "duration": duration,
+        "revision": revision,
+        "syncSeq": sync_seq,
+        "operationId": operation_id,
+        "updatedBy": actor_username,
+        "sender": actor_username,
+        "controllerUsername": actor_username,
+        "isController": True,
+        "roomCode": room_code,
+        "serverTimestamp": now_ms,
+        "updatedAtMs": now_ms,
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+async def _evaluate_netmirror_wait_barrier(
+    room_code: str,
+    room_doc: dict[str, Any],
+    mongo_db,
+    *,
+    actor_username: str,
+    now_ms: int,
+    preferred_time: Optional[float] = None,
+) -> None:
+    """Pause Server 2 NetMirror playback while any participant buffers, or resume when all are ready."""
+    nm_sync = room_doc.get("netmirrorSync") or {}
+    if not nm_sync.get("url"):
+        return
+    bucket = _get_netmirror_wait_bucket(room_code, nm_sync)
+    wait_payload = _build_netmirror_wait_payload(room_code, nm_sync)
+    rev = int(nm_sync.get("revision") or 1)
+    rate = float(nm_sync.get("playbackRate", 1.0) or 1.0)
+    dur = float(nm_sync.get("duration", 0.0) or 0.0)
+
+    if not wait_payload["allReady"]:
+        if bool(nm_sync.get("playing", False)):
+            bucket["wasPlayingBeforeWait"] = True
+            wait_payload["wasPlayingBeforeWait"] = True
+            paused_time = (
+                max(0.0, float(preferred_time))
+                if preferred_time is not None
+                else _live_netmirror_time(nm_sync, now_ms)
+            )
+            op_id = f"nm_wait_{secrets.token_hex(6)}"
+            updated_doc = None
+            if mongo_db is not None:
+                updated_doc = await RoomRepository(mongo_db).update_netmirror_playback(
+                    room_code,
+                    playing=False,
+                    current_time=paused_time,
+                    playback_rate=rate,
+                    duration=dur,
+                    updated_by=actor_username,
+                    updated_at_ms=now_ms,
+                    operation_id=op_id,
+                    expected_revision=rev,
+                )
+            updated_nm = (updated_doc or {}).get("netmirrorSync") or nm_sync
+            seq = int(updated_nm.get("syncSeq") or (int(nm_sync.get("syncSeq") or 1) + 1))
+            await room_manager.broadcast(
+                f"/topic/room/{room_code}/sync",
+                json.dumps(
+                    _make_netmirror_sync_broadcast_payload(
+                        action="NETMIRROR_PAUSE",
+                        updated_nm=updated_nm,
+                        playing=False,
+                        current_time=paused_time,
+                        playback_rate=rate,
+                        duration=dur,
+                        revision=rev,
+                        sync_seq=seq,
+                        operation_id=op_id,
+                        actor_username=actor_username,
+                        room_code=room_code,
+                        now_ms=now_ms,
+                        extra={
+                            "pausedForLoading": True,
+                            "waitingUsers": wait_payload["waitingUsers"],
+                        },
+                    )
+                ),
+            )
+        await room_manager.broadcast(f"/topic/room/{room_code}/sync", json.dumps(wait_payload))
+        return
+
+    await room_manager.broadcast(f"/topic/room/{room_code}/sync", json.dumps(wait_payload))
+    if bucket.get("wasPlayingBeforeWait"):
+        bucket["wasPlayingBeforeWait"] = False
+        resume_time = max(0.0, float(nm_sync.get("currentTime") or 0.0))
+        op_id = f"nm_resume_{secrets.token_hex(6)}"
+        updated_doc = None
+        if mongo_db is not None:
+            updated_doc = await RoomRepository(mongo_db).update_netmirror_playback(
+                room_code,
+                playing=True,
+                current_time=resume_time,
+                playback_rate=rate,
+                duration=dur,
+                updated_by=actor_username,
+                updated_at_ms=now_ms,
+                operation_id=op_id,
+                expected_revision=rev,
+            )
+        if mongo_db is not None and updated_doc is None:
+            return
+        updated_nm = (updated_doc or {}).get("netmirrorSync") or nm_sync
+        seq = int(updated_nm.get("syncSeq") or (int(nm_sync.get("syncSeq") or 1) + 1))
+        await room_manager.broadcast(
+            f"/topic/room/{room_code}/sync",
+            json.dumps(
+                _make_netmirror_sync_broadcast_payload(
+                    action="NETMIRROR_PLAY",
+                    updated_nm=updated_nm,
+                    playing=True,
+                    current_time=resume_time,
+                    playback_rate=rate,
+                    duration=dur,
+                    revision=rev,
+                    sync_seq=seq,
+                    operation_id=op_id,
+                    actor_username=actor_username,
+                    room_code=room_code,
+                    now_ms=now_ms,
+                    extra={"resumedFromWait": True},
+                )
+            ),
+        )
 
 
 def _invalidate_playback_session_cache(
@@ -1113,6 +1615,8 @@ _link_ip_flood_limiter = SlidingWindowRateLimiter(max_attempts=50, window_second
 _room_join_rate_limiter = SlidingWindowRateLimiter(max_attempts=10, window_seconds=300)
 _public_library_write_rate_limiter = SlidingWindowRateLimiter(max_attempts=15, window_seconds=600)
 _public_library_read_rate_limiter = SlidingWindowRateLimiter(max_attempts=180, window_seconds=60)
+_desktop_handoff_create_limiter = SlidingWindowRateLimiter(max_attempts=25, window_seconds=300)
+_desktop_handoff_exchange_limiter = SlidingWindowRateLimiter(max_attempts=30, window_seconds=300)
 
 
 def reset_security_rate_limiters() -> None:
@@ -1126,6 +1630,8 @@ def reset_security_rate_limiters() -> None:
         _room_join_rate_limiter,
         _public_library_write_rate_limiter,
         _public_library_read_rate_limiter,
+        _desktop_handoff_create_limiter,
+        _desktop_handoff_exchange_limiter,
     ):
         lim._buckets.clear()
     reset_otp_verify_limiters()
@@ -1185,6 +1691,20 @@ class RoomSettingsUpdateRequest(BaseModel):
     chatLocked: Optional[bool] = None
 
 
+class RoomExternalWebsiteUpdateRequest(BaseModel):
+    url: str
+    title: Optional[str] = None
+
+
+class RoomNetMirrorUpdateRequest(BaseModel):
+    url: str = NETMIRROR_DEFAULT_URL
+
+
+class RoomYouTubeUpdateRequest(BaseModel):
+    url: str
+    title: Optional[str] = None
+
+
 class RoomChatModerationRequest(BaseModel):
     muted: bool
 
@@ -1231,6 +1751,21 @@ class RoomRequest(BaseModel):
 
 class JoinRoomRequest(BaseModel):
     password: Optional[str] = None
+    handoffGrant: Optional[str] = None
+
+
+class DesktopHandoffCreateRequest(BaseModel):
+    nextPath: Optional[str] = "/movies?server=2"
+
+
+class DesktopHandoffExchangeRequest(BaseModel):
+    code: str
+
+
+class RoomNetMirrorSyncUpdateRequest(BaseModel):
+    url: str
+    title: Optional[str] = None
+    hasVideoControl: Optional[bool] = True
 
 class LocalVideoMetadataRequest(BaseModel):
     title: str
@@ -2103,6 +2638,9 @@ app.include_router(
     )
 )
 
+tmdb_service = TmdbService()
+movie_playback_registry = PlaybackProviderRegistry()
+
 
 @app.post("/api/auth/login")
 async def login(req: LoginRequest, request: Request):
@@ -2379,6 +2917,111 @@ async def get_current_user_profile(user: dict = Depends(get_current_user)):
     if profile is not None and user_doc.get("legacyId") is not None:
         profile["legacyId"] = int(user_doc["legacyId"])
     return profile
+
+
+@app.post("/api/auth/desktop-handoff")
+async def create_desktop_handoff(
+    req: DesktopHandoffCreateRequest,
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
+    """Issue a short-lived, single-use handoff code so Movbee Desktop can sign in without URL JWTs."""
+    client_ip = _extract_client_ip(request)
+    rate_key = f"{client_ip}:{user['mongoId']}"
+    retry_after = _desktop_handoff_create_limiter.check(rate_key)
+    if retry_after > 0:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many desktop launch requests. Please wait before trying again.",
+            headers={"Retry-After": str(retry_after)},
+        )
+    _desktop_handoff_create_limiter.record_failure(rate_key)
+
+    try:
+        redirect_path = sanitize_desktop_redirect_path(req.nextPath)
+    except DesktopHandoffError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    verified_room_code: Optional[str] = None
+    target_room_code = extract_room_code_from_redirect_path(redirect_path)
+    if target_room_code:
+        room_doc = await RoomRepository(mongo_db).get_by_code(target_room_code)
+        if room_doc and bool(room_doc.get("active", True)):
+            if RoomRepository.is_creator(room_doc, user["mongoId"]):
+                verified_room_code = room_doc["code"]
+            else:
+                membership = await RoomMembershipRepository(mongo_db).get_membership(
+                    room_code=room_doc["code"], username=user["username"]
+                )
+                if membership and bool(membership.get("active", True)):
+                    verified_room_code = room_doc["code"]
+
+    ticket = await DesktopHandoffRepository(mongo_db).create_ticket(
+        user_id=user["mongoId"],
+        username=user["username"],
+        redirect_path=redirect_path,
+        verified_room_code=verified_room_code,
+        ttl_seconds=DESKTOP_HANDOFF_TTL_SECONDS,
+    )
+    return ticket
+
+
+@app.post("/api/auth/desktop-handoff/exchange")
+async def exchange_desktop_handoff(
+    req: DesktopHandoffExchangeRequest,
+    request: Request,
+):
+    """Atomically exchange a single-use handoff code for a desktop session token and target route."""
+    client_ip = _extract_client_ip(request)
+    retry_after = _desktop_handoff_exchange_limiter.check(client_ip)
+    if retry_after > 0:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many desktop handoff exchange attempts. Please wait and try again.",
+            headers={"Retry-After": str(retry_after)},
+        )
+    _desktop_handoff_exchange_limiter.record_failure(client_ip)
+
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="Database is unavailable")
+
+    ticket = await DesktopHandoffRepository(mongo_db).consume_ticket(req.code)
+    if not ticket:
+        raise HTTPException(status_code=401, detail="Desktop session handoff code is invalid or expired.")
+
+    user_doc = await UserRepository(mongo_db).get_by_id(ticket["userId"])
+    if not user_doc or not bool(user_doc.get("active", True)) or user_doc.get("emailVerified") is False:
+        raise HTTPException(status_code=401, detail="Account is unavailable for desktop sign-in.")
+
+    _cache_user_summary(user_doc)
+    token = create_jwt(user_doc["username"])
+    actual_role = user_doc.get("role") or "ROLE_USER"
+
+    verified_room_code = ticket.get("verifiedRoomCode")
+    room_entry_grant: Optional[str] = None
+    if isinstance(verified_room_code, str) and verified_room_code:
+        room_entry_grant = _sign_scoped_token(
+            {"uid": str(user_doc["_id"]), "roomCode": verified_room_code},
+            purpose="desktop_room_grant",
+            ttl_seconds=ROOM_HANDOFF_GRANT_TTL_SECONDS,
+        )
+
+    return {
+        "token": token,
+        "tokenType": "Bearer",
+        "username": user_doc["username"],
+        "fullName": user_doc.get("fullName") or user_doc.get("displayName"),
+        "role": actual_role,
+        "isTeamMember": bool(user_doc.get("isTeamMember", False)),
+        "redirectPath": ticket["redirectPath"],
+        "verifiedRoomCode": verified_room_code,
+        "roomEntryGrant": room_entry_grant,
+    }
 
 @app.get("/api/admin/status")
 async def get_admin_status(user: dict = Depends(require_team_member)):
@@ -3326,8 +3969,30 @@ async def join_room(
     client_ip = _extract_client_ip(request)
     join_rate_key = f"{client_ip}:{user['username']}:{room_doc['code']}"
     if bool(room_doc.get("isPasswordProtected", False)):
-        # Only the authenticated MongoDB room creator (by creatorId ObjectId) may bypass the room password.
-        if not is_creator:
+        # Only the creator or an actively joined member presenting a short-lived desktop handoff grant may skip the prompt.
+        bypass_via_handoff = False
+        raw_grant = req.handoffGrant if req is not None else None
+        if not is_creator and raw_grant:
+            try:
+                grant_payload = _verify_scoped_token(
+                    raw_grant,
+                    expected_purpose="desktop_room_grant",
+                    expired_message="Desktop room handoff grant expired.",
+                    invalid_message="Invalid desktop room handoff grant.",
+                )
+                if (
+                    grant_payload.get("uid") == user["mongoId"]
+                    and str(grant_payload.get("roomCode") or "").upper() == room_doc["code"]
+                ):
+                    existing_membership = await membership_repo.get_membership(
+                        room_code=room_doc["code"], username=user["username"]
+                    )
+                    if existing_membership and bool(existing_membership.get("active", True)):
+                        bypass_via_handoff = True
+            except ValueError:
+                bypass_via_handoff = False
+
+        if not is_creator and not bypass_via_handoff:
             supplied_password = req.password if req is not None else None
             if supplied_password is None or supplied_password == "":
                 return JSONResponse(
@@ -3705,6 +4370,12 @@ async def _revoke_user_room_runtime(room_code: str, username: str) -> None:
         ready_bucket.pop(username, None)
         if not ready_bucket:
             viewer_ready_db.pop(room_code, None)
+    om_bucket = _online_movie_ready_db.get(room_code)
+    if om_bucket is not None:
+        (om_bucket.get("members") or {}).pop(username, None)
+    nm_bucket = _netmirror_ready_db.get(room_code)
+    if nm_bucket is not None:
+        (nm_bucket.get("members") or {}).pop(username, None)
 
     room_manager.remove_member(room_code, username)
     await browser_control_plane.handle_user_kicked(room_code, username)
@@ -3730,6 +4401,8 @@ async def _close_room_runtime(room_code: str, actor_username: str, mongo_db) -> 
     room_playback_runtime.pop(room_code, None)
     _sync_seq_counters.pop(room_code, None)
     viewer_ready_db.pop(room_code, None)
+    _online_movie_ready_db.pop(room_code, None)
+    _netmirror_ready_db.pop(room_code, None)
     if mongo_db is not None:
         await RoomMembershipRepository(mongo_db).clear_room_ephemeral_state(room_code)
         await PlaybackSessionRepository(mongo_db).release_room_sessions(room_code)
@@ -4560,6 +5233,577 @@ async def update_room_settings(
     user: dict = Depends(get_current_user),
 ):
     return await _apply_room_settings_update(code, req, user)
+
+
+def _resolve_frontend_origin() -> Optional[str]:
+    raw_fe = (os.getenv("FRONTEND_URL") or "").strip()
+    if not raw_fe:
+        return None
+    parsed = urllib.parse.urlparse(raw_fe)
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}".lower()
+    return None
+
+
+@app.get("/api/external-websites/allowlist")
+async def list_external_website_allowlist(user: dict = Depends(get_current_user)):
+    """Return authorized public external website providers and domains for Movbee rooms."""
+    return get_external_website_allowlist()
+
+
+@app.put("/api/rooms/{code}/external-website")
+async def set_room_external_website(
+    code: str,
+    req: RoomExternalWebsiteUpdateRequest,
+    user: dict = Depends(get_current_user),
+):
+    """Allow a Room Admin to validate and broadcast an allowlisted HTTPS external website URL."""
+    room_doc = await require_room_admin_async(code, user)
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    try:
+        validated = validate_external_website_url(req.url)
+    except ExternalWebsiteValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    frontend_origin = _resolve_frontend_origin()
+    probe = await anyio.to_thread.run_sync(
+        lambda: probe_external_website_embeddability(
+            validated["embedUrl"],
+            frontend_origin=frontend_origin,
+        )
+    )
+
+    clean_title = (
+        re.sub(r"[\x00-\x1f\x7f]+", " ", req.title).strip()[:120]
+        if isinstance(req.title, str)
+        else ""
+    )
+    resolved_title = clean_title or f"{validated['providerLabel']} · {validated['domain']}"
+
+    ext_payload = {
+        "url": validated["url"],
+        "embedUrl": validated["embedUrl"],
+        "openExternallyUrl": validated["openExternallyUrl"],
+        "domain": validated["domain"],
+        "provider": validated["provider"],
+        "providerLabel": validated["providerLabel"],
+        "title": resolved_title,
+        "syncMode": validated["syncMode"],
+        "supportsPlaybackSync": validated["supportsPlaybackSync"],
+        "embedOrigin": validated["embedOrigin"],
+        "embeddableStatus": probe.get("embeddableStatus") or "unknown",
+        "blockReason": probe.get("blockReason"),
+        "updatedBy": user["username"],
+        "playing": False,
+        "currentTime": float(validated.get("initialTime") or 0.0),
+        "updatedAtMs": int(time.time() * 1000),
+    }
+
+    updated_room = await RoomRepository(mongo_db).set_external_website(
+        room_doc["code"],
+        ext_payload,
+    )
+    if not updated_room:
+        raise HTTPException(status_code=404, detail="Room not found")
+
+    await PermissionAuditRepository(mongo_db).record_event(
+        event_type="ROOM_EXTERNAL_WEBSITE_UPDATED",
+        actor_username=user["username"],
+        actor_user_id=user["mongoId"],
+        room_code=updated_room["code"],
+        permission_level="ROOM_ADMIN",
+        summary=f"{user['username']} shared external website ({validated['domain']}) in room {updated_room['code']}.",
+    )
+    serialized = await serialize_room_async(
+        updated_room,
+        mongo_db,
+        include_playback_state=True,
+        viewer_username=user["username"],
+        viewer_user_id=user["mongoId"],
+    )
+    await _broadcast_room_state(
+        updated_room,
+        mongo_db,
+        event_type="ROOM_EXTERNAL_WEBSITE_UPDATED",
+        actor_username=user["username"],
+        message=f"External website updated to {validated['domain']} by {user['username']}.",
+        extra={"externalWebsite": serialized.get("externalWebsite")},
+    )
+    return serialized
+
+
+@app.delete("/api/rooms/{code}/external-website")
+async def clear_room_external_website(
+    code: str,
+    user: dict = Depends(get_current_user),
+):
+    """Allow a Room Admin to clear the active shared external website in the room."""
+    room_doc = await require_room_admin_async(code, user)
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    updated_room = await RoomRepository(mongo_db).set_external_website(
+        room_doc["code"],
+        None,
+    )
+    if not updated_room:
+        raise HTTPException(status_code=404, detail="Room not found")
+
+    await PermissionAuditRepository(mongo_db).record_event(
+        event_type="ROOM_EXTERNAL_WEBSITE_UPDATED",
+        actor_username=user["username"],
+        actor_user_id=user["mongoId"],
+        room_code=updated_room["code"],
+        permission_level="ROOM_ADMIN",
+        summary=f"{user['username']} cleared the external website in room {updated_room['code']}.",
+    )
+    serialized = await serialize_room_async(
+        updated_room,
+        mongo_db,
+        include_playback_state=True,
+        viewer_username=user["username"],
+        viewer_user_id=user["mongoId"],
+    )
+    await _broadcast_room_state(
+        updated_room,
+        mongo_db,
+        event_type="ROOM_EXTERNAL_WEBSITE_UPDATED",
+        actor_username=user["username"],
+        message=f"External website cleared by {user['username']}.",
+        extra={"externalWebsite": None},
+    )
+    return serialized
+
+
+async def _apply_room_netmirror_update(
+    code: str,
+    target_url: str,
+    user: dict,
+) -> dict:
+    room_doc = await require_room_admin_async(code, user)
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    try:
+        validated = validate_netmirror_url(target_url)
+    except NetMirrorValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    frontend_origin = _resolve_frontend_origin()
+    probe = await anyio.to_thread.run_sync(
+        lambda: probe_netmirror_availability(
+            validated["url"],
+            frontend_origin=frontend_origin,
+        )
+    )
+    nm_payload = {
+        **probe,
+        "updatedBy": user["username"],
+    }
+
+    updated_room = await RoomRepository(mongo_db).set_netmirror(room_doc["code"], nm_payload)
+    if not updated_room:
+        raise HTTPException(status_code=404, detail="Room not found")
+
+    await PermissionAuditRepository(mongo_db).record_event(
+        event_type="ROOM_NETMIRROR_UPDATED",
+        actor_username=user["username"],
+        actor_user_id=user["mongoId"],
+        room_code=updated_room["code"],
+        permission_level="ROOM_ADMIN",
+        summary=f"{user['username']} checked NetMirror ({probe['status']}) in room {updated_room['code']}.",
+    )
+    serialized = await serialize_room_async(
+        updated_room,
+        mongo_db,
+        include_playback_state=True,
+        viewer_username=user["username"],
+        viewer_user_id=user["mongoId"],
+    )
+    await _broadcast_room_state(
+        updated_room,
+        mongo_db,
+        event_type="ROOM_NETMIRROR_UPDATED",
+        actor_username=user["username"],
+        message=f"NetMirror state updated ({probe['status']}) by {user['username']}.",
+        extra={"netmirror": serialized.get("netmirror")},
+    )
+    return serialized
+
+
+@app.get("/api/rooms/{code}/netmirror")
+async def get_room_netmirror_status(
+    code: str,
+    user: dict = Depends(get_current_user),
+):
+    """Return the room's persisted NetMirror URL and availability/framing status."""
+    room_doc = await ensure_room_membership_async(
+        code, user["username"], verified_user_id=user["mongoId"]
+    )
+    return {
+        "roomCode": room_doc["code"],
+        "netmirror": RoomRepository.serialize_netmirror(room_doc.get("netmirror")),
+    }
+
+
+@app.put("/api/rooms/{code}/netmirror")
+async def set_room_netmirror(
+    code: str,
+    req: RoomNetMirrorUpdateRequest,
+    user: dict = Depends(get_current_user),
+):
+    """Validate NetMirror URL, run live DNS/HTTPS/framing check, persist, and broadcast to room."""
+    return await _apply_room_netmirror_update(code, req.url, user)
+
+
+@app.post("/api/rooms/{code}/netmirror/recheck")
+async def recheck_room_netmirror(
+    code: str,
+    user: dict = Depends(get_current_user),
+):
+    """Re-run live NetMirror availability and framing check for the room's active or default URL."""
+    room_doc = await require_room_admin_async(code, user)
+    existing_nm = room_doc.get("netmirror") or {}
+    target_url = existing_nm.get("url") or NETMIRROR_DEFAULT_URL
+    return await _apply_room_netmirror_update(room_doc["code"], target_url, user)
+
+
+@app.delete("/api/rooms/{code}/netmirror")
+async def clear_room_netmirror(
+    code: str,
+    user: dict = Depends(get_current_user),
+):
+    """Clear the active NetMirror state in the room (Room Admin only)."""
+    room_doc = await require_room_admin_async(code, user)
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    updated_room = await RoomRepository(mongo_db).set_netmirror(room_doc["code"], None)
+    if not updated_room:
+        raise HTTPException(status_code=404, detail="Room not found")
+
+    await PermissionAuditRepository(mongo_db).record_event(
+        event_type="ROOM_NETMIRROR_UPDATED",
+        actor_username=user["username"],
+        actor_user_id=user["mongoId"],
+        room_code=updated_room["code"],
+        permission_level="ROOM_ADMIN",
+        summary=f"{user['username']} cleared NetMirror in room {updated_room['code']}.",
+    )
+    serialized = await serialize_room_async(
+        updated_room,
+        mongo_db,
+        include_playback_state=True,
+        viewer_username=user["username"],
+        viewer_user_id=user["mongoId"],
+    )
+    await _broadcast_room_state(
+        updated_room,
+        mongo_db,
+        event_type="ROOM_NETMIRROR_UPDATED",
+        actor_username=user["username"],
+        message=f"NetMirror cleared by {user['username']}.",
+        extra={"netmirror": None},
+    )
+    return serialized
+
+
+@app.get("/api/rooms/{code}/netmirror-sync")
+async def get_room_netmirror_sync(
+    code: str,
+    user: dict = Depends(get_current_user),
+):
+    """Return synchronized live Server 2 (NetMirror) URL & playback state for a room."""
+    room_doc = await ensure_room_membership_async(
+        code, user["username"], verified_user_id=user["mongoId"]
+    )
+    return {
+        "roomCode": room_doc["code"],
+        "netmirrorSync": RoomRepository.serialize_netmirror_sync(room_doc.get("netmirrorSync")),
+    }
+
+
+@app.put("/api/rooms/{code}/netmirror-sync")
+async def set_room_netmirror_sync(
+    code: str,
+    req: RoomNetMirrorSyncUpdateRequest,
+    user: dict = Depends(get_current_user),
+):
+    """Persist and broadcast live Server 2 (NetMirror) URL selection inside a room (Room Admin only)."""
+    room_doc = await require_room_admin_async(code, user)
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    try:
+        canonical_url = validate_live_netmirror_sync_url(req.url)
+    except DesktopHandoffError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    now_ms = int(time.time() * 1000)
+    clean_title = (req.title or "").strip()[:160] or "NetMirror"
+    state_payload = {
+        "url": canonical_url,
+        "title": clean_title,
+        "playing": False,
+        "currentTime": 0.0,
+        "playbackRate": 1.0,
+        "duration": 0.0,
+        "hasVideoControl": True if req.hasVideoControl is None else bool(req.hasVideoControl),
+        "updatedBy": user["username"],
+        "updatedAtMs": now_ms,
+        "operationId": f"nm_nav_{secrets.token_hex(6)}",
+    }
+    updated_room = await RoomRepository(mongo_db).set_netmirror_sync(room_doc["code"], state_payload)
+    if not updated_room:
+        raise HTTPException(status_code=404, detail="Room not found")
+
+    updated_nm = updated_room.get("netmirrorSync") or state_payload
+    _reset_netmirror_wait_state(updated_room["code"], updated_nm)
+    serialized_nm = RoomRepository.serialize_netmirror_sync(updated_nm, now_ms=now_ms)
+    serialized = await serialize_room_async(
+        updated_room,
+        mongo_db,
+        include_playback_state=True,
+        viewer_username=user["username"],
+        viewer_user_id=user["mongoId"],
+    )
+    await _broadcast_room_state(
+        updated_room,
+        mongo_db,
+        event_type="ROOM_NETMIRROR_SYNC_UPDATED",
+        actor_username=user["username"],
+        message=f"Server 2 (NetMirror) synced by {user['username']}.",
+        extra={"netmirrorSync": serialized_nm},
+    )
+    await room_manager.broadcast(
+        f"/topic/room/{updated_room['code']}/sync",
+        json.dumps(
+            _make_netmirror_sync_broadcast_payload(
+                action="NETMIRROR_NAVIGATE",
+                updated_nm=updated_nm,
+                playing=False,
+                current_time=0.0,
+                playback_rate=1.0,
+                duration=0.0,
+                revision=int(updated_nm.get("revision") or 1),
+                sync_seq=int(updated_nm.get("syncSeq") or 1),
+                operation_id=str(updated_nm.get("operationId") or "nm_nav"),
+                actor_username=user["username"],
+                room_code=updated_room["code"],
+                now_ms=now_ms,
+            )
+        ),
+    )
+    return serialized
+
+
+@app.delete("/api/rooms/{code}/netmirror-sync")
+async def clear_room_netmirror_sync(
+    code: str,
+    user: dict = Depends(get_current_user),
+):
+    """Clear live Server 2 (NetMirror) room sync state (Room Admin only)."""
+    room_doc = await require_room_admin_async(code, user)
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    updated_room = await RoomRepository(mongo_db).set_netmirror_sync(room_doc["code"], None)
+    if not updated_room:
+        raise HTTPException(status_code=404, detail="Room not found")
+
+    _reset_netmirror_wait_state(updated_room["code"], None)
+    serialized = await serialize_room_async(
+        updated_room,
+        mongo_db,
+        include_playback_state=True,
+        viewer_username=user["username"],
+        viewer_user_id=user["mongoId"],
+    )
+    await _broadcast_room_state(
+        updated_room,
+        mongo_db,
+        event_type="ROOM_NETMIRROR_SYNC_UPDATED",
+        actor_username=user["username"],
+        message=f"Server 2 (NetMirror) cleared by {user['username']}.",
+        extra={"netmirrorSync": None},
+    )
+    await room_manager.broadcast(
+        f"/topic/room/{updated_room['code']}/sync",
+        json.dumps(
+            {
+                "action": "NETMIRROR_CLEAR",
+                "roomCode": updated_room["code"],
+                "sender": user["username"],
+                "serverTimestamp": int(time.time() * 1000),
+            }
+        ),
+    )
+    return serialized
+
+
+@app.get("/api/rooms/{code}/youtube")
+async def get_room_youtube_sync(
+    code: str,
+    user: dict = Depends(get_current_user),
+):
+    """Return the room's synchronized official YouTube IFrame Player API state."""
+    room_doc = await ensure_room_membership_async(
+        code, user["username"], verified_user_id=user["mongoId"]
+    )
+    return {
+        "roomCode": room_doc["code"],
+        "youtubeSync": RoomRepository.serialize_youtube_sync(room_doc.get("youtubeSync")),
+    }
+
+
+@app.put("/api/rooms/{code}/youtube")
+async def set_room_youtube_sync(
+    code: str,
+    req: RoomYouTubeUpdateRequest,
+    user: dict = Depends(get_current_user),
+):
+    """Validate an official YouTube video/playlist URL, persist room state, and broadcast to members."""
+    room_doc = await require_room_admin_async(code, user)
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    try:
+        parsed = await anyio.to_thread.run_sync(
+            lambda: parse_youtube_target(
+                req.url,
+                custom_title=req.title,
+                fetch_oembed=True,
+            )
+        )
+    except YouTubeValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    now_ms = int(time.time() * 1000)
+    op_id = f"yt_load_{secrets.token_hex(6)}"
+    yt_payload = {
+        "videoId": parsed.get("videoId"),
+        "playlistId": parsed.get("playlistId"),
+        "canonicalUrl": parsed["canonicalUrl"],
+        "embedUrl": parsed["embedUrl"],
+        "embedOrigin": parsed["embedOrigin"],
+        "title": parsed["title"],
+        "playing": False,
+        "currentTime": float(parsed.get("initialTime") or 0.0),
+        "playbackRate": 1.0,
+        "duration": 0.0,
+        "updatedBy": user["username"],
+        "updatedAtMs": now_ms,
+        "operationId": op_id,
+        "scheduledStartAt": None,
+    }
+
+    updated_room = await RoomRepository(mongo_db).set_youtube_sync(room_doc["code"], yt_payload)
+    if not updated_room:
+        raise HTTPException(status_code=404, detail="Room not found")
+
+    await PermissionAuditRepository(mongo_db).record_event(
+        event_type="ROOM_YOUTUBE_UPDATED",
+        actor_username=user["username"],
+        actor_user_id=user["mongoId"],
+        room_code=updated_room["code"],
+        permission_level="ROOM_ADMIN",
+        summary=f"{user['username']} loaded YouTube video ({parsed.get('videoId') or parsed.get('playlistId')}) in room {updated_room['code']}.",
+    )
+    serialized = await serialize_room_async(
+        updated_room,
+        mongo_db,
+        include_playback_state=True,
+        viewer_username=user["username"],
+        viewer_user_id=user["mongoId"],
+    )
+    yt_serialized = serialized.get("youtubeSync")
+    await _broadcast_room_state(
+        updated_room,
+        mongo_db,
+        event_type="ROOM_YOUTUBE_UPDATED",
+        actor_username=user["username"],
+        message=f"YouTube video updated by {user['username']}.",
+        extra={"youtubeSync": yt_serialized},
+    )
+    if yt_serialized is not None:
+        await room_manager.broadcast(
+            f"/topic/room/{updated_room['code']}/sync",
+            json.dumps(
+                {
+                    "action": "YT_LOAD",
+                    **yt_serialized,
+                    "sender": user["username"],
+                    "controllerUsername": user["username"],
+                    "isController": True,
+                    "roomCode": updated_room["code"],
+                    "serverTimestamp": now_ms,
+                }
+            ),
+        )
+    return serialized
+
+
+@app.delete("/api/rooms/{code}/youtube")
+async def clear_room_youtube_sync(
+    code: str,
+    user: dict = Depends(get_current_user),
+):
+    """Clear the active synchronized YouTube video in the room (Room Admin only)."""
+    room_doc = await require_room_admin_async(code, user)
+    mongo_db = get_mongo_database()
+    if mongo_db is None:
+        raise HTTPException(status_code=503, detail="MongoDB room database is unavailable")
+
+    updated_room = await RoomRepository(mongo_db).set_youtube_sync(room_doc["code"], None)
+    if not updated_room:
+        raise HTTPException(status_code=404, detail="Room not found")
+
+    await PermissionAuditRepository(mongo_db).record_event(
+        event_type="ROOM_YOUTUBE_UPDATED",
+        actor_username=user["username"],
+        actor_user_id=user["mongoId"],
+        room_code=updated_room["code"],
+        permission_level="ROOM_ADMIN",
+        summary=f"{user['username']} cleared the YouTube player in room {updated_room['code']}.",
+    )
+    serialized = await serialize_room_async(
+        updated_room,
+        mongo_db,
+        include_playback_state=True,
+        viewer_username=user["username"],
+        viewer_user_id=user["mongoId"],
+    )
+    await _broadcast_room_state(
+        updated_room,
+        mongo_db,
+        event_type="ROOM_YOUTUBE_UPDATED",
+        actor_username=user["username"],
+        message=f"YouTube session cleared by {user['username']}.",
+        extra={"youtubeSync": None},
+    )
+    await room_manager.broadcast(
+        f"/topic/room/{updated_room['code']}/sync",
+        json.dumps(
+            {
+                "action": "YT_CLEAR",
+                "sender": user["username"],
+                "controllerUsername": user["username"],
+                "isController": True,
+                "roomCode": updated_room["code"],
+                "serverTimestamp": int(time.time() * 1000),
+            }
+        ),
+    )
+    return serialized
 
 
 @app.get("/api/rooms/{code}/permission-history")
@@ -6508,6 +7752,32 @@ async def _handle_stomp_member_departed(
         ready_bucket.pop(username, None)
         if not ready_bucket:
             viewer_ready_db.pop(room_code, None)
+    om_bucket = _online_movie_ready_db.get(room_code)
+    if om_bucket is not None and username in (om_bucket.get("members") or {}):
+        om_bucket["members"].pop(username, None)
+        if mongo_db is not None:
+            latest_om_room = await RoomRepository(mongo_db).get_by_code(room_code) or fallback_room_doc
+            if latest_om_room and bool(latest_om_room.get("active", True)):
+                await _evaluate_online_movie_wait_barrier(
+                    room_code,
+                    latest_om_room,
+                    mongo_db,
+                    actor_username=username,
+                    now_ms=int(time.time() * 1000),
+                )
+    nm_bucket = _netmirror_ready_db.get(room_code)
+    if nm_bucket is not None and username in (nm_bucket.get("members") or {}):
+        nm_bucket["members"].pop(username, None)
+        if mongo_db is not None:
+            latest_nm_room = await RoomRepository(mongo_db).get_by_code(room_code) or fallback_room_doc
+            if latest_nm_room and bool(latest_nm_room.get("active", True)):
+                await _evaluate_netmirror_wait_barrier(
+                    room_code,
+                    latest_nm_room,
+                    mongo_db,
+                    actor_username=username,
+                    now_ms=int(time.time() * 1000),
+                )
 
     await browser_control_plane.handle_user_disconnected(room_code, username)
     if mongo_db is not None:
@@ -6893,6 +8163,21 @@ async def websocket_endpoint(websocket: WebSocket):
                                 "controller_user_id": live["lastUpdatedById"],
                                 "controllerUsername": live["controllerUsername"] or creator_username,
                                 "targetUsername": conn.username,
+                                "youtubeSync": RoomRepository.serialize_youtube_sync(
+                                    room_doc.get("youtubeSync"), now_ms=now_ms
+                                ),
+                                "onlineMovieSync": RoomRepository.serialize_online_movie_sync(
+                                    room_doc.get("onlineMovieSync"), now_ms=now_ms
+                                ),
+                                "movieWaitStatus": _build_online_movie_wait_payload(
+                                    room_code, room_doc.get("onlineMovieSync")
+                                ),
+                                "netmirrorSync": RoomRepository.serialize_netmirror_sync(
+                                    room_doc.get("netmirrorSync"), now_ms=now_ms
+                                ),
+                                "netmirrorWaitStatus": _build_netmirror_wait_payload(
+                                    room_code, room_doc.get("netmirrorSync")
+                                ),
                             }
                             await room_manager.send_to_connection(
                                 conn,
@@ -7001,6 +8286,655 @@ async def websocket_endpoint(websocket: WebSocket):
                             has_control = await RoomMembershipRepository(mongo_db).has_full_access(
                                 room_code=room_code, username=conn.username
                             )
+
+                        if action_type in ("YT_PLAY", "YT_PAUSE", "YT_SEEK", "YT_RATE", "YT_HEARTBEAT"):
+                            if not has_control:
+                                err_frame = make_stomp_frame(
+                                    "ERROR",
+                                    {"message": "Only a Room Admin can control synchronized YouTube playback."},
+                                )
+                                await websocket.send_text(err_frame)
+                                continue
+
+                            yt_state = room_doc.get("youtubeSync") or {}
+                            if not yt_state.get("canonicalUrl"):
+                                err_frame = make_stomp_frame(
+                                    "ERROR",
+                                    {"message": "No active YouTube video is loaded in this room."},
+                                )
+                                await websocket.send_text(err_frame)
+                                continue
+
+                            current_rev = int(yt_state.get("revision") or 1)
+                            req_rev = _parse_finite_int(msg_data.get("revision"))
+                            if req_rev is not None and req_rev != current_rev:
+                                continue
+
+                            try:
+                                yt_time = _parse_finite_float(
+                                    msg_data.get("currentTime"), default=0.0, min_val=0.0, strict=True
+                                )
+                                yt_rate = _parse_finite_float(
+                                    msg_data.get("playbackRate"),
+                                    default=float(yt_state.get("playbackRate", 1.0) or 1.0),
+                                    min_val=0.25,
+                                    max_val=2.0,
+                                    strict=True,
+                                )
+                                yt_duration = _parse_optional_duration(
+                                    msg_data.get("duration"),
+                                    default=float(yt_state.get("duration", 0.0) or 0.0),
+                                )
+                            except (TypeError, ValueError):
+                                err_frame = make_stomp_frame(
+                                    "ERROR",
+                                    {"message": "Invalid numeric YouTube playback sync payload"},
+                                )
+                                await websocket.send_text(err_frame)
+                                continue
+
+                            if action_type == "YT_HEARTBEAT" and not bool(yt_state.get("playing", False)):
+                                continue
+
+                            if action_type == "YT_PLAY":
+                                next_playing = True
+                            elif action_type == "YT_PAUSE":
+                                next_playing = False
+                            elif action_type == "YT_SEEK" and "playing" in msg_data:
+                                next_playing = bool(msg_data.get("playing"))
+                            else:
+                                next_playing = bool(yt_state.get("playing", False))
+
+                            client_time = _parse_finite_int(msg_data.get("clientTime"))
+                            if client_time is not None:
+                                latency = now_ms - client_time
+                                if 0 < latency < 120000:
+                                    room_manager.record_latency(room_code, latency)
+                                    playback_metrics.record_ws_latency(room_code, latency)
+
+                            op_id = str(msg_data.get("operationId") or f"yt_{secrets.token_hex(6)}")[:80]
+                            updated_yt_doc = None
+                            if mongo_db is not None:
+                                updated_yt_doc = await RoomRepository(mongo_db).update_youtube_playback(
+                                    room_code,
+                                    playing=next_playing,
+                                    current_time=yt_time,
+                                    playback_rate=yt_rate,
+                                    duration=yt_duration,
+                                    updated_by=conn.username,
+                                    updated_at_ms=now_ms,
+                                    operation_id=op_id,
+                                    scheduled_start_at=None,
+                                    expected_revision=current_rev,
+                                )
+                            if mongo_db is not None and updated_yt_doc is None:
+                                continue
+
+                            updated_yt = (updated_yt_doc or {}).get("youtubeSync") or yt_state
+                            updated_seq = int(updated_yt.get("syncSeq") or (int(yt_state.get("syncSeq") or 1) + 1))
+
+                            await room_manager.broadcast(
+                                f"/topic/room/{room_code}/sync",
+                                json.dumps(
+                                    {
+                                        "action": action_type,
+                                        "videoId": updated_yt.get("videoId"),
+                                        "playlistId": updated_yt.get("playlistId"),
+                                        "canonicalUrl": updated_yt.get("canonicalUrl"),
+                                        "embedUrl": updated_yt.get("embedUrl"),
+                                        "playing": next_playing,
+                                        "currentTime": yt_time,
+                                        "playbackRate": yt_rate,
+                                        "duration": yt_duration,
+                                        "revision": current_rev,
+                                        "syncSeq": updated_seq,
+                                        "operationId": op_id,
+                                        "scheduledStartAt": None,
+                                        "sender": conn.username,
+                                        "controllerUsername": conn.username,
+                                        "isController": True,
+                                        "roomCode": room_code,
+                                        "serverTimestamp": now_ms,
+                                        "updatedAtMs": now_ms,
+                                    }
+                                ),
+                            )
+                            continue
+
+                        if action_type == "MOVIE_READINESS":
+                            ms_state = room_doc.get("onlineMovieSync") or {}
+                            if not ms_state.get("tmdbId") or not bool(ms_state.get("syncSupported", False)):
+                                continue
+                            current_rev = int(ms_state.get("revision") or 1)
+                            req_rev = _parse_finite_int(msg_data.get("revision"))
+                            if req_rev is not None and req_rev != current_rev:
+                                continue
+                            try:
+                                mr_time = _parse_finite_float(
+                                    msg_data.get("currentTime"),
+                                    default=float(ms_state.get("currentTime") or 0.0),
+                                    min_val=0.0,
+                                    strict=True,
+                                )
+                            except (TypeError, ValueError):
+                                mr_time = max(0.0, float(ms_state.get("currentTime") or 0.0))
+
+                            mr_ready = bool(msg_data.get("ready", False))
+                            mr_state = str(msg_data.get("state") or ("ready" if mr_ready else "loading")).strip().lower()[:24]
+                            if mr_state not in ("loading", "buffering", "seeking", "ready"):
+                                mr_state = "ready" if mr_ready else "loading"
+                            bucket = _get_online_movie_wait_bucket(room_code, ms_state)
+                            bucket["members"][conn.username] = {
+                                "ready": mr_ready,
+                                "state": mr_state,
+                                "currentTime": mr_time,
+                                "updatedAtMs": now_ms,
+                            }
+                            await _evaluate_online_movie_wait_barrier(
+                                room_code,
+                                room_doc,
+                                mongo_db,
+                                actor_username=conn.username,
+                                now_ms=now_ms,
+                            )
+                            continue
+
+                        if action_type in ("MOVIE_PLAY", "MOVIE_PAUSE", "MOVIE_SEEK", "MOVIE_RATE", "MOVIE_HEARTBEAT"):
+                            if not has_control:
+                                err_frame = make_stomp_frame(
+                                    "ERROR",
+                                    {"message": "Only a Room Admin can control synchronized Online Movies playback."},
+                                )
+                                await websocket.send_text(err_frame)
+                                continue
+
+                            ms_state = room_doc.get("onlineMovieSync") or {}
+                            if not ms_state.get("tmdbId"):
+                                err_frame = make_stomp_frame(
+                                    "ERROR",
+                                    {"message": "No Online Movie or episode is currently selected in this room."},
+                                )
+                                await websocket.send_text(err_frame)
+                                continue
+
+                            if not bool(ms_state.get("syncSupported", False)):
+                                err_frame = make_stomp_frame(
+                                    "ERROR",
+                                    {"message": "This playback provider does not support synchronized player controls."},
+                                )
+                                await websocket.send_text(err_frame)
+                                continue
+
+                            current_rev = int(ms_state.get("revision") or 1)
+                            req_rev = _parse_finite_int(msg_data.get("revision"))
+                            if req_rev is not None and req_rev != current_rev:
+                                continue
+
+                            try:
+                                mv_time = _parse_finite_float(
+                                    msg_data.get("currentTime"), default=0.0, min_val=0.0, strict=True
+                                )
+                                mv_rate = _parse_finite_float(
+                                    msg_data.get("playbackRate"),
+                                    default=float(ms_state.get("playbackRate", 1.0) or 1.0),
+                                    min_val=0.25,
+                                    max_val=2.0,
+                                    strict=True,
+                                )
+                                mv_duration = _parse_optional_duration(
+                                    msg_data.get("duration"),
+                                    default=float(ms_state.get("duration", 0.0) or 0.0),
+                                )
+                            except (TypeError, ValueError):
+                                err_frame = make_stomp_frame(
+                                    "ERROR",
+                                    {"message": "Invalid numeric Online Movies playback sync payload"},
+                                )
+                                await websocket.send_text(err_frame)
+                                continue
+
+                            if action_type == "MOVIE_HEARTBEAT" and not bool(ms_state.get("playing", False)):
+                                continue
+
+                            bucket = _get_online_movie_wait_bucket(room_code, ms_state)
+                            wait_before = _build_online_movie_wait_payload(room_code, ms_state)
+                            force_play = bool(msg_data.get("forcePlay", False))
+                            paused_for_loading = False
+                            awaiting_seek_ready = False
+
+                            if action_type == "MOVIE_PLAY":
+                                if force_play:
+                                    bucket["wasPlayingBeforeWait"] = False
+                                    for m_info in (bucket.get("members") or {}).values():
+                                        m_info["ready"] = True
+                                        m_info["state"] = "ready"
+                                    next_playing = True
+                                elif not wait_before["allReady"]:
+                                    bucket["wasPlayingBeforeWait"] = True
+                                    next_playing = False
+                                    paused_for_loading = True
+                                else:
+                                    bucket["wasPlayingBeforeWait"] = False
+                                    next_playing = True
+                            elif action_type == "MOVIE_PAUSE":
+                                bucket["wasPlayingBeforeWait"] = False
+                                next_playing = False
+                            elif action_type == "MOVIE_SEEK":
+                                desired_playing = (
+                                    bool(msg_data.get("playing"))
+                                    if "playing" in msg_data
+                                    else (bool(ms_state.get("playing", False)) or bool(bucket.get("wasPlayingBeforeWait", False)))
+                                )
+                                tracked_members = bucket.get("members") or {}
+                                if not force_play and desired_playing and len(tracked_members) > 1:
+                                    bucket["wasPlayingBeforeWait"] = True
+                                    for uname_k, m_info in tracked_members.items():
+                                        if uname_k != conn.username:
+                                            m_info["ready"] = False
+                                            m_info["state"] = "seeking"
+                                    next_playing = False
+                                    awaiting_seek_ready = True
+                                elif not force_play and desired_playing and not wait_before["allReady"]:
+                                    bucket["wasPlayingBeforeWait"] = True
+                                    next_playing = False
+                                    paused_for_loading = True
+                                else:
+                                    if not desired_playing:
+                                        bucket["wasPlayingBeforeWait"] = False
+                                    next_playing = desired_playing
+                            else:
+                                next_playing = bool(ms_state.get("playing", False))
+
+                            client_time = _parse_finite_int(msg_data.get("clientTime"))
+                            if client_time is not None:
+                                latency = now_ms - client_time
+                                if 0 < latency < 120000:
+                                    room_manager.record_latency(room_code, latency)
+                                    playback_metrics.record_ws_latency(room_code, latency)
+
+                            op_id = str(msg_data.get("operationId") or f"mv_{secrets.token_hex(6)}")[:80]
+                            updated_ms_doc = None
+                            if mongo_db is not None:
+                                updated_ms_doc = await RoomRepository(mongo_db).update_online_movie_playback(
+                                    room_code,
+                                    playing=next_playing,
+                                    current_time=mv_time,
+                                    playback_rate=mv_rate,
+                                    duration=mv_duration,
+                                    updated_by=conn.username,
+                                    updated_at_ms=now_ms,
+                                    operation_id=op_id,
+                                    expected_revision=current_rev,
+                                )
+                            if mongo_db is not None and updated_ms_doc is None:
+                                continue
+
+                            updated_ms = (updated_ms_doc or {}).get("onlineMovieSync") or ms_state
+                            updated_seq = int(updated_ms.get("syncSeq") or (int(ms_state.get("syncSeq") or 1) + 1))
+
+                            broadcast_action = (
+                                "MOVIE_PAUSE"
+                                if (action_type == "MOVIE_PLAY" and paused_for_loading)
+                                else action_type
+                            )
+                            await room_manager.broadcast(
+                                f"/topic/room/{room_code}/sync",
+                                json.dumps(
+                                    _make_movie_sync_broadcast_payload(
+                                        action=broadcast_action,
+                                        updated_ms=updated_ms,
+                                        playing=next_playing,
+                                        current_time=mv_time,
+                                        playback_rate=mv_rate,
+                                        duration=mv_duration,
+                                        revision=current_rev,
+                                        sync_seq=updated_seq,
+                                        operation_id=op_id,
+                                        actor_username=conn.username,
+                                        room_code=room_code,
+                                        now_ms=now_ms,
+                                        extra={
+                                            "pausedForLoading": paused_for_loading,
+                                            "awaitingSeekReady": awaiting_seek_ready,
+                                            "waitingUsers": wait_before["waitingUsers"] if paused_for_loading else None,
+                                        },
+                                    )
+                                ),
+                            )
+                            if paused_for_loading or awaiting_seek_ready or force_play:
+                                await room_manager.broadcast(
+                                    f"/topic/room/{room_code}/sync",
+                                    json.dumps(_build_online_movie_wait_payload(room_code, updated_ms)),
+                                )
+                            continue
+
+                        if action_type == "NETMIRROR_READINESS":
+                            nm_sync = room_doc.get("netmirrorSync") or {}
+                            if not nm_sync.get("url"):
+                                continue
+                            current_rev = int(nm_sync.get("revision") or 1)
+                            req_rev = _parse_finite_int(msg_data.get("revision"))
+                            if req_rev is not None and req_rev != current_rev:
+                                continue
+                            try:
+                                nr_time = _parse_finite_float(
+                                    msg_data.get("currentTime"),
+                                    default=float(nm_sync.get("currentTime") or 0.0),
+                                    min_val=0.0,
+                                    strict=True,
+                                )
+                            except (TypeError, ValueError):
+                                nr_time = max(0.0, float(nm_sync.get("currentTime") or 0.0))
+
+                            nr_ready = bool(msg_data.get("ready", False))
+                            nr_state = str(msg_data.get("state") or ("ready" if nr_ready else "loading")).strip().lower()[:24]
+                            if nr_state not in ("loading", "buffering", "seeking", "ready"):
+                                nr_state = "ready" if nr_ready else "loading"
+                            bucket = _get_netmirror_wait_bucket(room_code, nm_sync)
+                            bucket["members"][conn.username] = {
+                                "ready": nr_ready,
+                                "state": nr_state,
+                                "currentTime": nr_time,
+                                "updatedAtMs": now_ms,
+                            }
+                            await _evaluate_netmirror_wait_barrier(
+                                room_code,
+                                room_doc,
+                                mongo_db,
+                                actor_username=conn.username,
+                                now_ms=now_ms,
+                            )
+                            continue
+
+                        if action_type == "NETMIRROR_NAVIGATE":
+                            if not has_control:
+                                err_frame = make_stomp_frame(
+                                    "ERROR",
+                                    {"message": "Only a Room Admin can change the shared NetMirror page."},
+                                )
+                                await websocket.send_text(err_frame)
+                                continue
+                            try:
+                                target_nm_url = validate_live_netmirror_sync_url(msg_data.get("url"))
+                            except DesktopHandoffError as exc:
+                                err_frame = make_stomp_frame("ERROR", {"message": str(exc)})
+                                await websocket.send_text(err_frame)
+                                continue
+                            clean_title = str(msg_data.get("title") or "NetMirror").strip()[:160] or "NetMirror"
+                            op_id = str(msg_data.get("operationId") or f"nm_nav_{secrets.token_hex(6)}")[:80]
+                            next_state = {
+                                "url": target_nm_url,
+                                "title": clean_title,
+                                "playing": False,
+                                "currentTime": 0.0,
+                                "playbackRate": 1.0,
+                                "duration": 0.0,
+                                "hasVideoControl": bool(msg_data.get("hasVideoControl", True)),
+                                "updatedBy": conn.username,
+                                "updatedAtMs": now_ms,
+                                "operationId": op_id,
+                            }
+                            updated_room_doc = (
+                                await RoomRepository(mongo_db).set_netmirror_sync(room_code, next_state)
+                                if mongo_db is not None
+                                else None
+                            )
+                            updated_nm = (updated_room_doc or {}).get("netmirrorSync") or next_state
+                            rev_val = int(updated_nm.get("revision") or 1)
+                            seq_val = int(updated_nm.get("syncSeq") or 1)
+                            _reset_netmirror_wait_state(room_code, updated_nm)
+                            await room_manager.broadcast(
+                                f"/topic/room/{room_code}/sync",
+                                json.dumps(
+                                    _make_netmirror_sync_broadcast_payload(
+                                        action="NETMIRROR_NAVIGATE",
+                                        updated_nm=updated_nm,
+                                        playing=False,
+                                        current_time=0.0,
+                                        playback_rate=1.0,
+                                        duration=0.0,
+                                        revision=rev_val,
+                                        sync_seq=seq_val,
+                                        operation_id=op_id,
+                                        actor_username=conn.username,
+                                        room_code=room_code,
+                                        now_ms=now_ms,
+                                    )
+                                ),
+                            )
+                            continue
+
+                        if action_type in ("NETMIRROR_PLAY", "NETMIRROR_PAUSE", "NETMIRROR_SEEK", "NETMIRROR_RATE", "NETMIRROR_HEARTBEAT"):
+                            if not has_control:
+                                err_frame = make_stomp_frame(
+                                    "ERROR",
+                                    {"message": "Only a Room Admin can control synchronized Server 2 playback."},
+                                )
+                                await websocket.send_text(err_frame)
+                                continue
+
+                            nm_sync = room_doc.get("netmirrorSync") or {}
+                            if not nm_sync.get("url"):
+                                err_frame = make_stomp_frame(
+                                    "ERROR",
+                                    {"message": "No NetMirror page is currently synced in this room."},
+                                )
+                                await websocket.send_text(err_frame)
+                                continue
+
+                            current_rev = int(nm_sync.get("revision") or 1)
+                            req_rev = _parse_finite_int(msg_data.get("revision"))
+                            if req_rev is not None and req_rev != current_rev:
+                                continue
+
+                            try:
+                                nm_time = _parse_finite_float(
+                                    msg_data.get("currentTime"), default=0.0, min_val=0.0, strict=True
+                                )
+                                nm_rate = _parse_finite_float(
+                                    msg_data.get("playbackRate"),
+                                    default=float(nm_sync.get("playbackRate", 1.0) or 1.0),
+                                    min_val=0.25,
+                                    max_val=2.0,
+                                    strict=True,
+                                )
+                                nm_duration = _parse_optional_duration(
+                                    msg_data.get("duration"),
+                                    default=float(nm_sync.get("duration", 0.0) or 0.0),
+                                )
+                            except (TypeError, ValueError):
+                                err_frame = make_stomp_frame(
+                                    "ERROR",
+                                    {"message": "Invalid numeric NetMirror playback sync payload"},
+                                )
+                                await websocket.send_text(err_frame)
+                                continue
+
+                            if action_type == "NETMIRROR_HEARTBEAT" and not bool(nm_sync.get("playing", False)):
+                                continue
+
+                            bucket = _get_netmirror_wait_bucket(room_code, nm_sync)
+                            wait_before = _build_netmirror_wait_payload(room_code, nm_sync)
+                            force_play = bool(msg_data.get("forcePlay", False))
+                            paused_for_loading = False
+                            awaiting_seek_ready = False
+
+                            if action_type == "NETMIRROR_PLAY":
+                                if force_play:
+                                    bucket["wasPlayingBeforeWait"] = False
+                                    for m_info in (bucket.get("members") or {}).values():
+                                        m_info["ready"] = True
+                                        m_info["state"] = "ready"
+                                    next_playing = True
+                                elif not wait_before["allReady"]:
+                                    bucket["wasPlayingBeforeWait"] = True
+                                    next_playing = False
+                                    paused_for_loading = True
+                                else:
+                                    bucket["wasPlayingBeforeWait"] = False
+                                    next_playing = True
+                            elif action_type == "NETMIRROR_PAUSE":
+                                bucket["wasPlayingBeforeWait"] = False
+                                next_playing = False
+                            elif action_type == "NETMIRROR_SEEK":
+                                desired_playing = (
+                                    bool(msg_data.get("playing"))
+                                    if "playing" in msg_data
+                                    else (bool(nm_sync.get("playing", False)) or bool(bucket.get("wasPlayingBeforeWait", False)))
+                                )
+                                tracked_members = bucket.get("members") or {}
+                                if not force_play and desired_playing and len(tracked_members) > 1:
+                                    bucket["wasPlayingBeforeWait"] = True
+                                    for uname_k, m_info in tracked_members.items():
+                                        if uname_k != conn.username:
+                                            m_info["ready"] = False
+                                            m_info["state"] = "seeking"
+                                    next_playing = False
+                                    awaiting_seek_ready = True
+                                elif not force_play and desired_playing and not wait_before["allReady"]:
+                                    bucket["wasPlayingBeforeWait"] = True
+                                    next_playing = False
+                                    paused_for_loading = True
+                                else:
+                                    if not desired_playing:
+                                        bucket["wasPlayingBeforeWait"] = False
+                                    next_playing = desired_playing
+                            else:
+                                next_playing = bool(nm_sync.get("playing", False))
+
+                            has_video_ctrl = (
+                                bool(msg_data.get("hasVideoControl"))
+                                if "hasVideoControl" in msg_data
+                                else None
+                            )
+                            op_id = str(msg_data.get("operationId") or f"nm_{secrets.token_hex(6)}")[:80]
+                            updated_nm_doc = None
+                            if mongo_db is not None:
+                                updated_nm_doc = await RoomRepository(mongo_db).update_netmirror_playback(
+                                    room_code,
+                                    playing=next_playing,
+                                    current_time=nm_time,
+                                    playback_rate=nm_rate,
+                                    duration=nm_duration,
+                                    has_video_control=has_video_ctrl,
+                                    updated_by=conn.username,
+                                    updated_at_ms=now_ms,
+                                    operation_id=op_id,
+                                    expected_revision=current_rev,
+                                )
+                            if mongo_db is not None and updated_nm_doc is None:
+                                continue
+
+                            updated_nm = (updated_nm_doc or {}).get("netmirrorSync") or nm_sync
+                            updated_seq = int(updated_nm.get("syncSeq") or (int(nm_sync.get("syncSeq") or 1) + 1))
+
+                            broadcast_action = (
+                                "NETMIRROR_PAUSE"
+                                if (action_type == "NETMIRROR_PLAY" and paused_for_loading)
+                                else action_type
+                            )
+                            await room_manager.broadcast(
+                                f"/topic/room/{room_code}/sync",
+                                json.dumps(
+                                    _make_netmirror_sync_broadcast_payload(
+                                        action=broadcast_action,
+                                        updated_nm=updated_nm,
+                                        playing=next_playing,
+                                        current_time=nm_time,
+                                        playback_rate=nm_rate,
+                                        duration=nm_duration,
+                                        revision=current_rev,
+                                        sync_seq=updated_seq,
+                                        operation_id=op_id,
+                                        actor_username=conn.username,
+                                        room_code=room_code,
+                                        now_ms=now_ms,
+                                        extra={
+                                            "pausedForLoading": paused_for_loading,
+                                            "awaitingSeekReady": awaiting_seek_ready,
+                                            "waitingUsers": wait_before["waitingUsers"] if paused_for_loading else None,
+                                        },
+                                    )
+                                ),
+                            )
+                            if paused_for_loading or awaiting_seek_ready or force_play:
+                                await room_manager.broadcast(
+                                    f"/topic/room/{room_code}/sync",
+                                    json.dumps(_build_netmirror_wait_payload(room_code, updated_nm)),
+                                )
+                            continue
+
+                        if action_type == "EXTERNAL_SITE_SYNC":
+                            if not has_control:
+                                err_frame = make_stomp_frame(
+                                    "ERROR",
+                                    {"message": "Only a Room Admin can synchronize external player playback."},
+                                )
+                                await websocket.send_text(err_frame)
+                                continue
+
+                            ext_state = room_doc.get("externalWebsite") or {}
+                            if not ext_state.get("url") or not ext_state.get("supportsPlaybackSync"):
+                                err_frame = make_stomp_frame(
+                                    "ERROR",
+                                    {"message": "Playback sync is only active for official SDK external players (YouTube / Vimeo)."},
+                                )
+                                await websocket.send_text(err_frame)
+                                continue
+
+                            current_rev = int(ext_state.get("revision") or 1)
+                            req_rev = _parse_finite_int(msg_data.get("revision"))
+                            if req_rev is not None and req_rev != current_rev:
+                                continue
+
+                            try:
+                                ext_time = _parse_finite_float(
+                                    msg_data.get("currentTime"), default=0.0, min_val=0.0, strict=True
+                                )
+                            except (TypeError, ValueError):
+                                err_frame = make_stomp_frame(
+                                    "ERROR",
+                                    {"message": "Invalid numeric external playback sync payload"},
+                                )
+                                await websocket.send_text(err_frame)
+                                continue
+
+                            ext_cmd = str(msg_data.get("command") or ("PLAY" if msg_data.get("playing") else "PAUSE")).upper()[:16]
+                            if ext_cmd not in ("PLAY", "PAUSE", "SEEK", "STATE"):
+                                ext_cmd = "STATE"
+                            ext_playing = True if ext_cmd == "PLAY" else (False if ext_cmd == "PAUSE" else bool(msg_data.get("playing")))
+
+                            if mongo_db is not None:
+                                await RoomRepository(mongo_db).update_external_website_playback(
+                                    room_code,
+                                    playing=ext_playing,
+                                    current_time=ext_time,
+                                    updated_by=conn.username,
+                                    updated_at_ms=now_ms,
+                                    expected_revision=current_rev,
+                                )
+
+                            await room_manager.broadcast(
+                                f"/topic/room/{room_code}/sync",
+                                json.dumps(
+                                    {
+                                        "action": "EXTERNAL_SITE_SYNC",
+                                        "command": ext_cmd,
+                                        "playing": ext_playing,
+                                        "currentTime": ext_time,
+                                        "revision": current_rev,
+                                        "url": ext_state.get("url"),
+                                        "provider": ext_state.get("provider"),
+                                        "syncMode": ext_state.get("syncMode"),
+                                        "sender": conn.username,
+                                        "controllerUsername": conn.username,
+                                        "isController": True,
+                                        "roomCode": room_code,
+                                        "serverTimestamp": now_ms,
+                                    }
+                                ),
+                            )
+                            continue
 
                         # Buffering indicators must never cancel seek barriers or mutate persistent playback state;
                         # viewers reporting individual PLAYBACK_ERROR likewise never pause the room.
@@ -7434,3 +9368,23 @@ app.include_router(
         has_room_full_access_fn=has_room_full_access_async,
     )
 )
+
+app.include_router(
+    build_online_movies_router(
+        get_mongo_db_fn=lambda: get_mongo_database(),
+        get_current_user=get_current_user,
+        require_room_admin_fn=require_room_admin_async,
+        ensure_room_member_fn=lambda code, uname, vid: ensure_room_membership_async(
+            code, uname, verified_user_id=vid
+        ),
+        serialize_room_fn=serialize_room_async,
+        broadcast_room_state_fn=_broadcast_room_state,
+        room_manager=room_manager,
+        tmdb_service=tmdb_service,
+        provider_registry=movie_playback_registry,
+        resolve_frontend_origin_fn=_resolve_frontend_origin,
+        on_online_movie_changed_fn=_reset_online_movie_wait_state,
+    )
+)
+
+app.include_router(build_netmirror_router())

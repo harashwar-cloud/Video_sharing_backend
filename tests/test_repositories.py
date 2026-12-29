@@ -351,6 +351,7 @@ def make_mock_db() -> dict[str, InMemoryAsyncCollection]:
         ),
         "email_verifications": InMemoryAsyncCollection([]),
         "otp_records": InMemoryAsyncCollection([]),
+        "desktop_handoffs": InMemoryAsyncCollection([(("codeHash",), False)]),
         "admin_authorizations": InMemoryAsyncCollection([]),
         "permission_audit_logs": InMemoryAsyncCollection([]),
         "google_drive_connections": InMemoryAsyncCollection([(("userId",), False)]),
