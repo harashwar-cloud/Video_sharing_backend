@@ -8530,7 +8530,9 @@ async def websocket_endpoint(websocket: WebSocket):
                                     else (bool(ms_state.get("playing", False)) or bool(bucket.get("wasPlayingBeforeWait", False)))
                                 )
                                 tracked_members = bucket.get("members") or {}
-                                if not force_play and desired_playing and len(tracked_members) > 1:
+                                live_mv_time = _live_online_movie_time(ms_state, now_ms)
+                                is_large_seek = abs(mv_time - live_mv_time) > 15.0
+                                if not force_play and desired_playing and len(tracked_members) > 1 and is_large_seek:
                                     bucket["wasPlayingBeforeWait"] = True
                                     for uname_k, m_info in tracked_members.items():
                                         if uname_k != conn.username:
@@ -8557,36 +8559,27 @@ async def websocket_endpoint(websocket: WebSocket):
                                     playback_metrics.record_ws_latency(room_code, latency)
 
                             op_id = str(msg_data.get("operationId") or f"mv_{secrets.token_hex(6)}")[:80]
-                            updated_ms_doc = None
-                            if mongo_db is not None:
-                                updated_ms_doc = await RoomRepository(mongo_db).update_online_movie_playback(
-                                    room_code,
-                                    playing=next_playing,
-                                    current_time=mv_time,
-                                    playback_rate=mv_rate,
-                                    duration=mv_duration,
-                                    updated_by=conn.username,
-                                    updated_at_ms=now_ms,
-                                    operation_id=op_id,
-                                    expected_revision=current_rev,
-                                )
-                            if mongo_db is not None and updated_ms_doc is None:
-                                continue
-
-                            updated_ms = (updated_ms_doc or {}).get("onlineMovieSync") or ms_state
-                            updated_seq = int(updated_ms.get("syncSeq") or (int(ms_state.get("syncSeq") or 1) + 1))
+                            seq_key = f"{room_code}:mv:{current_rev}"
+                            updated_seq = max(int(ms_state.get("syncSeq") or 1), _sync_seq_counters.get(seq_key, 1)) + 1
+                            _sync_seq_counters[seq_key] = updated_seq
 
                             broadcast_action = (
                                 "MOVIE_PAUSE"
                                 if (action_type == "MOVIE_PLAY" and paused_for_loading)
                                 else action_type
                             )
+                            broadcast_ms = int(time.time() * 1000)
+                            scheduled_start_ms = (
+                                broadcast_ms + COORDINATED_RESUME_LEAD_MS
+                                if (broadcast_action == "MOVIE_PLAY" and next_playing and len(room_manager.get_members(room_code)) > 1)
+                                else None
+                            )
                             await room_manager.broadcast(
                                 f"/topic/room/{room_code}/sync",
                                 json.dumps(
                                     _make_movie_sync_broadcast_payload(
                                         action=broadcast_action,
-                                        updated_ms=updated_ms,
+                                        updated_ms=ms_state,
                                         playing=next_playing,
                                         current_time=mv_time,
                                         playback_rate=mv_rate,
@@ -8596,11 +8589,12 @@ async def websocket_endpoint(websocket: WebSocket):
                                         operation_id=op_id,
                                         actor_username=conn.username,
                                         room_code=room_code,
-                                        now_ms=now_ms,
+                                        now_ms=broadcast_ms,
                                         extra={
                                             "pausedForLoading": paused_for_loading,
                                             "awaitingSeekReady": awaiting_seek_ready,
                                             "waitingUsers": wait_before["waitingUsers"] if paused_for_loading else None,
+                                            "scheduledStartAt": scheduled_start_ms,
                                         },
                                     )
                                 ),
@@ -8608,7 +8602,19 @@ async def websocket_endpoint(websocket: WebSocket):
                             if paused_for_loading or awaiting_seek_ready or force_play:
                                 await room_manager.broadcast(
                                     f"/topic/room/{room_code}/sync",
-                                    json.dumps(_build_online_movie_wait_payload(room_code, updated_ms)),
+                                    json.dumps(_build_online_movie_wait_payload(room_code, ms_state)),
+                                )
+                            if mongo_db is not None and action_type != "MOVIE_HEARTBEAT":
+                                await RoomRepository(mongo_db).update_online_movie_playback(
+                                    room_code,
+                                    playing=next_playing,
+                                    current_time=mv_time,
+                                    playback_rate=mv_rate,
+                                    duration=mv_duration,
+                                    updated_by=conn.username,
+                                    updated_at_ms=broadcast_ms,
+                                    operation_id=op_id,
+                                    expected_revision=current_rev,
                                 )
                             continue
 
@@ -8787,7 +8793,9 @@ async def websocket_endpoint(websocket: WebSocket):
                                     else (bool(nm_sync.get("playing", False)) or bool(bucket.get("wasPlayingBeforeWait", False)))
                                 )
                                 tracked_members = bucket.get("members") or {}
-                                if not force_play and desired_playing and len(tracked_members) > 1:
+                                live_nm_time = _live_netmirror_time(nm_sync, now_ms)
+                                is_large_seek = abs(nm_time - live_nm_time) > 15.0
+                                if not force_play and desired_playing and len(tracked_members) > 1 and is_large_seek:
                                     bucket["wasPlayingBeforeWait"] = True
                                     for uname_k, m_info in tracked_members.items():
                                         if uname_k != conn.username:
@@ -8812,37 +8820,32 @@ async def websocket_endpoint(websocket: WebSocket):
                                 else None
                             )
                             op_id = str(msg_data.get("operationId") or f"nm_{secrets.token_hex(6)}")[:80]
-                            updated_nm_doc = None
-                            if mongo_db is not None:
-                                updated_nm_doc = await RoomRepository(mongo_db).update_netmirror_playback(
-                                    room_code,
-                                    playing=next_playing,
-                                    current_time=nm_time,
-                                    playback_rate=nm_rate,
-                                    duration=nm_duration,
-                                    has_video_control=has_video_ctrl,
-                                    updated_by=conn.username,
-                                    updated_at_ms=now_ms,
-                                    operation_id=op_id,
-                                    expected_revision=current_rev,
-                                )
-                            if mongo_db is not None and updated_nm_doc is None:
-                                continue
-
-                            updated_nm = (updated_nm_doc or {}).get("netmirrorSync") or nm_sync
-                            updated_seq = int(updated_nm.get("syncSeq") or (int(nm_sync.get("syncSeq") or 1) + 1))
+                            seq_key = f"{room_code}:nm:{current_rev}"
+                            updated_seq = max(int(nm_sync.get("syncSeq") or 1), _sync_seq_counters.get(seq_key, 1)) + 1
+                            _sync_seq_counters[seq_key] = updated_seq
 
                             broadcast_action = (
                                 "NETMIRROR_PAUSE"
                                 if (action_type == "NETMIRROR_PLAY" and paused_for_loading)
                                 else action_type
                             )
+                            broadcast_ms = int(time.time() * 1000)
+                            scheduled_start_ms = (
+                                broadcast_ms + COORDINATED_RESUME_LEAD_MS
+                                if (broadcast_action == "NETMIRROR_PLAY" and next_playing and len(room_manager.get_members(room_code)) > 1)
+                                else None
+                            )
+                            updated_nm_view = (
+                                {**nm_sync, "hasVideoControl": has_video_ctrl}
+                                if has_video_ctrl is not None
+                                else nm_sync
+                            )
                             await room_manager.broadcast(
                                 f"/topic/room/{room_code}/sync",
                                 json.dumps(
                                     _make_netmirror_sync_broadcast_payload(
                                         action=broadcast_action,
-                                        updated_nm=updated_nm,
+                                        updated_nm=updated_nm_view,
                                         playing=next_playing,
                                         current_time=nm_time,
                                         playback_rate=nm_rate,
@@ -8852,11 +8855,12 @@ async def websocket_endpoint(websocket: WebSocket):
                                         operation_id=op_id,
                                         actor_username=conn.username,
                                         room_code=room_code,
-                                        now_ms=now_ms,
+                                        now_ms=broadcast_ms,
                                         extra={
                                             "pausedForLoading": paused_for_loading,
                                             "awaitingSeekReady": awaiting_seek_ready,
                                             "waitingUsers": wait_before["waitingUsers"] if paused_for_loading else None,
+                                            "scheduledStartAt": scheduled_start_ms,
                                         },
                                     )
                                 ),
@@ -8864,7 +8868,20 @@ async def websocket_endpoint(websocket: WebSocket):
                             if paused_for_loading or awaiting_seek_ready or force_play:
                                 await room_manager.broadcast(
                                     f"/topic/room/{room_code}/sync",
-                                    json.dumps(_build_netmirror_wait_payload(room_code, updated_nm)),
+                                    json.dumps(_build_netmirror_wait_payload(room_code, updated_nm_view)),
+                                )
+                            if mongo_db is not None and action_type != "NETMIRROR_HEARTBEAT":
+                                await RoomRepository(mongo_db).update_netmirror_playback(
+                                    room_code,
+                                    playing=next_playing,
+                                    current_time=nm_time,
+                                    playback_rate=nm_rate,
+                                    duration=nm_duration,
+                                    has_video_control=has_video_ctrl,
+                                    updated_by=conn.username,
+                                    updated_at_ms=broadcast_ms,
+                                    operation_id=op_id,
+                                    expected_revision=current_rev,
                                 )
                             continue
 
