@@ -8569,11 +8569,6 @@ async def websocket_endpoint(websocket: WebSocket):
                                 else action_type
                             )
                             broadcast_ms = int(time.time() * 1000)
-                            scheduled_start_ms = (
-                                broadcast_ms + COORDINATED_RESUME_LEAD_MS
-                                if (broadcast_action == "MOVIE_PLAY" and next_playing and len(room_manager.get_members(room_code)) > 1)
-                                else None
-                            )
                             await room_manager.broadcast(
                                 f"/topic/room/{room_code}/sync",
                                 json.dumps(
@@ -8594,7 +8589,6 @@ async def websocket_endpoint(websocket: WebSocket):
                                             "pausedForLoading": paused_for_loading,
                                             "awaitingSeekReady": awaiting_seek_ready,
                                             "waitingUsers": wait_before["waitingUsers"] if paused_for_loading else None,
-                                            "scheduledStartAt": scheduled_start_ms,
                                         },
                                     )
                                 ),
@@ -8604,8 +8598,8 @@ async def websocket_endpoint(websocket: WebSocket):
                                     f"/topic/room/{room_code}/sync",
                                     json.dumps(_build_online_movie_wait_payload(room_code, ms_state)),
                                 )
-                            if mongo_db is not None and action_type != "MOVIE_HEARTBEAT":
-                                await RoomRepository(mongo_db).update_online_movie_playback(
+                            if mongo_db is not None:
+                                db_coro = RoomRepository(mongo_db).update_online_movie_playback(
                                     room_code,
                                     playing=next_playing,
                                     current_time=mv_time,
@@ -8616,6 +8610,10 @@ async def websocket_endpoint(websocket: WebSocket):
                                     operation_id=op_id,
                                     expected_revision=current_rev,
                                 )
+                                if action_type == "MOVIE_HEARTBEAT":
+                                    asyncio.create_task(db_coro)
+                                else:
+                                    await db_coro
                             continue
 
                         if action_type == "NETMIRROR_READINESS":
@@ -8830,11 +8828,6 @@ async def websocket_endpoint(websocket: WebSocket):
                                 else action_type
                             )
                             broadcast_ms = int(time.time() * 1000)
-                            scheduled_start_ms = (
-                                broadcast_ms + COORDINATED_RESUME_LEAD_MS
-                                if (broadcast_action == "NETMIRROR_PLAY" and next_playing and len(room_manager.get_members(room_code)) > 1)
-                                else None
-                            )
                             updated_nm_view = (
                                 {**nm_sync, "hasVideoControl": has_video_ctrl}
                                 if has_video_ctrl is not None
@@ -8860,7 +8853,6 @@ async def websocket_endpoint(websocket: WebSocket):
                                             "pausedForLoading": paused_for_loading,
                                             "awaitingSeekReady": awaiting_seek_ready,
                                             "waitingUsers": wait_before["waitingUsers"] if paused_for_loading else None,
-                                            "scheduledStartAt": scheduled_start_ms,
                                         },
                                     )
                                 ),
@@ -8870,8 +8862,8 @@ async def websocket_endpoint(websocket: WebSocket):
                                     f"/topic/room/{room_code}/sync",
                                     json.dumps(_build_netmirror_wait_payload(room_code, updated_nm_view)),
                                 )
-                            if mongo_db is not None and action_type != "NETMIRROR_HEARTBEAT":
-                                await RoomRepository(mongo_db).update_netmirror_playback(
+                            if mongo_db is not None:
+                                db_coro = RoomRepository(mongo_db).update_netmirror_playback(
                                     room_code,
                                     playing=next_playing,
                                     current_time=nm_time,
@@ -8883,6 +8875,10 @@ async def websocket_endpoint(websocket: WebSocket):
                                     operation_id=op_id,
                                     expected_revision=current_rev,
                                 )
+                                if action_type == "NETMIRROR_HEARTBEAT":
+                                    asyncio.create_task(db_coro)
+                                else:
+                                    await db_coro
                             continue
 
                         if action_type == "EXTERNAL_SITE_SYNC":
